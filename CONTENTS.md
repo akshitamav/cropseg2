@@ -9,16 +9,19 @@ project_ver2/
 ├── docs/decisions.md             every data, preprocessing, prompt, method, metric and evaluation decision, with evidence (PROPOSED until approved)
 ├── requirements.txt              pinned Python packages (Python 3.15)
 ├── requirements-lock.txt         every package in .venv with its exact version (pip freeze)
+├── requirements-dev.txt          mypy and pyflakes, only for checking the code: .venv/bin/python -m mypy (settings in mypy.ini, strict)
+├── mypy.ini                      the type-check settings: every Python file of the project, strict
 ├── .env.example                  the API keys to fill in (copy to .env, which is not shared)
 ├── .claude/agents/verifier.md    Claude Code subagent: skeptical read-only check of a change, gives PASS / PASS WITH ISSUES / FAIL
 │
 ├── llm.py                        LangChain calls: paint() a picture back, ask() text back. Providers gemini, chatgpt, claude, fake
-├── masks.py                      picture => mask (paint colour per band), registration check, overlays, scoring
+├── masks.py                      picture => mask (paint colour per band), overlays, scoring
 ├── data.py                       paths, VH windows, the test images and their labels, saving runs (Run), checking them (check, status)
-├── methods.py                    the eight methods and their prompts
+├── prompts.py                    every prompt sent to a model, one global each, with a comment on where it is used
+├── methods.py                    the eight methods (zero_shot, voting, the loops, crop and paste) and the critic's box reader
 ├── run.py                        runs one method on the test images, SAR (VH) or optical (optical_rgb)
 ├── analyze.py                    summary, paired tests, threshold sensitivity, no-model baselines, gallery. No calls
-├── selftest.py                   130 checks with the misbehaving fake model (temp folder, no calls): run after every change
+├── selftest.py                   140 checks with the misbehaving fake model (temp folder, no calls): run after every change
 │
 ├── datasets_download/
 │   ├── download_datasets.sh      Sen1Floods11 (gsutil) and S1S2-Water (Zenodo)

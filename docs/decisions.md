@@ -711,3 +711,19 @@ Kept, and why: converting a reply to RGB (reads its colours; the mode is recorde
 Effect on saved runs: the 6 Gemini zero-shot runs count as stale ("settings changed": max_aspect_change is no longer a setting). None of their replies was refused for shape (no failures.csv), so their pictures and scores are what the new code makes. Their saved pictures are the resized 512 px ones: the 1024 px replies were not kept.
 Evidence: selftest.py, 140 checks pass; the new checks fail when the old behaviour is put back (critic shown a redrawn mask, action-gated paste, silent resize)
 Date: 2026-11-15
+
+## D-067  Type hints on every function, checked with mypy --strict
+Status: DIRECTED by the user in chat (2026-11-15): "This codebase is missing type hints and it makes it horrible to read. I want type hints, and I want them checked with a linter." The user chose mypy and strict checking when asked.
+Area: code quality
+Decision: Every function in the project has type hints. `.venv/bin/python -m mypy` (settings in mypy.ini) checks all 16 Python files with --strict; it passes. mypy 2.4.1 is a new dependency, kept in requirements-dev.txt so that requirements.txt (what the runs were made with) is unchanged. Packages without hints (tifffile, dotenv, the LangChain provider packages' own internals) are not errors.
+Changes that were more than adding hints (behaviour the same, checked by selftest.py: 140 checks, unchanged):
+- Pillow's resize settings are written Image.Resampling.X (the same values as Image.X, which the checker does not see)
+- data.py takes the outline note from prompts.py, not through llm.py. selftest.py now changes it there, so the check "another model's runs are not stale" can fail
+- data.Run no longer keeps a reference to the llm module (self.llm); it imports it where it is used
+- measured() refuses being given neither a picture nor a mask. The Claude outline reader raises ValueError("no JSON in the answer") instead of an AttributeError (the failed call's message changes). The converters raise a ValueError with the file name where a name did not match
+- common_structure.run_graph: the number of tries is the constant GRAPH_TRIES (it was an unused keyword)
+- Pairs returned by methods.tried() (result, error) are narrowed with an assert where the result is used
+- Two lines in the converters carry a type: ignore (the SNAP graph values passed as ** cannot be told apart from convert's own options)
+Not re-run: the converters (they need SNAP and the raw datasets); only type-checked and imported.
+Evidence: mypy: 726 errors before, 0 after. Three planted mistakes (a wrong argument type, a function without hints, a mask of the wrong kind) each fail the check
+Date: 2026-11-15

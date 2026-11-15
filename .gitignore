@@ -26,3 +26,5 @@ unused/
 !results/
 results/*
 !results/baseline.csv
+
+.mypy_cache/

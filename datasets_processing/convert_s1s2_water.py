@@ -13,8 +13,10 @@ import json
 import re
 import tempfile
 from pathlib import Path
+from typing import Any
 import numpy as np
 import tifffile
+from numpy.typing import NDArray
 from PIL import Image
 import common_structure as structuring
 from data import s1s2_sar_is_db
@@ -26,25 +28,25 @@ SEED = 2026
 
 
 # Rows and columns of the 10 m grid (the Sentinel-2 image), and S1 pixels per 10 m pixel along each side
-def grid_10m(img_tif, image, s1_shape):
+def grid_10m(img_tif: Path, image: str, s1_shape: tuple[int, ...]) -> tuple[tuple[int, int], tuple[float, float]]:
     with tifffile.TiffFile(img_tif.with_name(f"sentinel12_s2_{image}_img.tif")) as t:
         h, w = t.series[0].shape[:2]
     return (h, w), (s1_shape[0] / h, s1_shape[1] / w)
 
 
 # The S1 pixels under the 10 m image tile at (y, x)
-def s1_window(y, x, ratio):
+def s1_window(y: int, x: int, ratio: tuple[float, float]) -> tuple[slice, slice]:
     return np.s_[round(y * ratio[0]):round((y + TILE) * ratio[0]), round(x * ratio[1]):round((x + TILE) * ratio[1])]
 
 
 # One band brought to 512 x 512 by averaging (Image.BOX: each 10 m pixel is the plain mean of the S1 pixels whose centres fall in
 # it, all with the same weight; a pixel cut by the edge is not weighted by its area)
-def to_10m(band):
-    return np.asarray(Image.fromarray(band.astype(np.float32)).resize((TILE, TILE), Image.BOX))
+def to_10m(band: NDArray[Any]) -> NDArray[np.float32]:
+    return np.asarray(Image.fromarray(band.astype(np.float32)).resize((TILE, TILE), Image.Resampling.BOX))
 
 
 # Top-left 10 m pixels (row, col) of 8 random image tiles with enough SAR data, seeded with SEED + the image number
-def pick_image_tiles(valid, grid, ratio, image):
+def pick_image_tiles(valid: NDArray[Any], grid: tuple[int, int], ratio: tuple[float, float], image: str) -> list[tuple[int, int]]:
     tiles = [(y, x) for y in range(0, grid[0] - TILE + 1, TILE) for x in range(0, grid[1] - TILE + 1, TILE)
              if (valid[s1_window(y, x, ratio)] > 0).mean() >= MIN_VALID]
     chosen = np.random.default_rng(SEED + int(image)).permutation(len(tiles))[:TILES_PER_IMAGE]
@@ -53,9 +55,12 @@ def pick_image_tiles(valid, grid, ratio, image):
 
 # Converts the chosen image tiles of one whole image, image tiles that are done are skipped (unless redo)
 # SAR (_img): dB x 100, band 0 = VV, band 1 = VH. Label (_msk): 1 = water. Valid mask (_valid): 0 = no data
-def convert_image(job):
+def convert_image(job: tuple[Path, Path, bool]) -> None:
     img_tif, out, redo = job
-    image = re.search(r"sentinel12_s1_(\d+)_img", img_tif.name).group(1)
+    found = re.search(r"sentinel12_s1_(\d+)_img", img_tif.name)
+    if found is None:
+        raise ValueError(f"{img_tif.name} is not a sentinel12_s1_<number>_img file")
+    image = found.group(1)
     sar = tifffile.imread(img_tif)
     msk = tifffile.imread(img_tif.with_name(f"sentinel12_s1_{image}_msk.tif"))
     valid = tifffile.imread(img_tif.with_name(f"sentinel12_s1_{image}_valid.tif"))
@@ -75,17 +80,17 @@ def convert_image(job):
                                 water=to_10m(msk[window] > 0) > 0.5,
                                 sar_nodata=to_10m(ok) < 0.999,
                                 region=f"0,0,{TILE},{TILE}", # the whole 10 m image tile
-                                **structuring.vh_window("s1s2_water"))
+                                **structuring.vh_window("s1s2_water"))  # type: ignore[arg-type] # the graph values cannot be named like convert's own options
 
 
 # True if the paper put this whole image in its test split
-def is_test_image(img_tif):
+def is_test_image(img_tif: Path) -> bool:
     meta = next(img_tif.parent.glob("sentinel12_*_meta.json"))
     with open(meta) as f:
-        return json.load(f)["properties"]["split"] == "test"
+        return bool(json.load(f)["properties"]["split"] == "test")
 
 
-def main():
+def main() -> None:
     args = structuring.parse_args("S1S2-Water images => 512 x 512 PNG image tiles at 10 m", "s1s2_water", "s1s2_water", workers=2)
     images = [t for t in sorted(args.raw.glob("**/sentinel12_s1_*_img.tif")) if is_test_image(t) and s1s2_sar_is_db(t)]
     structuring.run_parallel(convert_image, [(t, args.out, args.redo) for t in images], args.workers)

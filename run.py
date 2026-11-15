@@ -11,7 +11,7 @@
 # up-to-date run is never paid for twice, so repeating a --redo command goes on where it stopped
 import argparse
 import llm
-from data import BANDS, CALL_METHODS, DATASETS, OPTICAL, StaleRun, load_samples, reread, status
+from data import BANDS, CALL_METHODS, DATASETS, OPTICAL, Sample, StaleRun, load_samples, reread, status
 from masks import PAINT_COLOR
 from methods import METHODS, optical_prompt
 
@@ -21,7 +21,7 @@ MODEL_DOWN_IMAGES = 3 # this many images in a row given up for failed model call
 # Runs the method on every sample that is not done yet. Out of credits stops the run; an image with llm.MAX_FAILS_IN_A_ROW failed
 # model calls in a row (in every method; fewer are retried, or in a loop are steps that change nothing) is given up, and
 # MODEL_DOWN_IMAGES of them in a row stop the run. Any other error skips the image. Returns the images not done
-def run_all(method, samples, band, n, redo=False):
+def run_all(method: str, samples: list[Sample], band: str, n: int, redo: bool = False) -> list[str]:
     failed, down_in_a_row = [], 0
     for i, sample in enumerate(samples, 1):
         llm.fails_in_a_row = 0 # the failed-call limit counts within one image
@@ -66,7 +66,7 @@ def run_all(method, samples, band, n, redo=False):
 
 # --reread: the saved pictures of zero_shot or oracle_generator read again with the mask reader in use (data.reread), no calls.
 # Returns the images not read again
-def reread_all(method, samples, band):
+def reread_all(method: str, samples: list[Sample], band: str) -> list[str]:
     failed = []
     for sample in samples:
         try:
@@ -79,7 +79,7 @@ def reread_all(method, samples, band):
     return failed
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Run one method on the selected images")
     parser.add_argument("method", choices=METHODS)
     parser.add_argument("--band", default="VH", choices=BANDS, help="VH = the SAR picture, optical_rgb = the Sentinel-2 picture")

@@ -10,11 +10,13 @@ import random
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent)) # data.py is one folder up
-from masks import box_mean
-from data import DATASETS, INPUTS, NO_DATA, ROOT, SELECTED, WATER, event_of
+from masks import NO_DATA, WATER, box_mean
+from data import DATASETS, INPUTS, ROOT, SELECTED, event_of
 
 N = 20 # images per dataset
 SEED = 2026
@@ -27,7 +29,7 @@ COPIED = ("VH.png", "optical_rgb.png", "ground_truth.png", "ground_truth_s2.png"
 
 # Chance that a random water pixel is darker than a random land pixel (1.0 = always). Only written to the csv, not a rule
 # None (blank in the csv) if the image has almost no water or almost no land, then there is nothing to compare
-def agreement(darkness, is_water):
+def agreement(darkness: NDArray[np.float64], is_water: NDArray[np.bool_]) -> float | None:
     rng = np.random.default_rng(0)
     water, land = darkness[is_water], darkness[~is_water]
     if len(water) < 50 or len(land) < 50:
@@ -40,12 +42,12 @@ def agreement(darkness, is_water):
 #   GEOID-Flood: all of the held-out set, the paper's test set for the comparison across datasets
 #   S1S2-Water: the image tiles of the whole images whose split is "test"
 # The split ("train", "val", "test") of one S1S2-Water whole image, from its metadata file
-def split_of(meta):
+def split_of(meta: str) -> str:
     with open(meta) as f:
-        return json.load(f)["properties"]["split"]
+        return str(json.load(f)["properties"]["split"])
 
 
-def test_images(dataset):
+def test_images(dataset: str) -> set[str]:
     if dataset == "sen1floods11": # each line is "<image>.tif,<label>.tif"
         lines = (RAW / "sen1floods11/v1.1/splits/flood_handlabeled/flood_test_data.csv").read_text().split()
         return {line.split(",")[0].removesuffix(".tif") for line in lines}
@@ -56,7 +58,7 @@ def test_images(dataset):
 
 
 # Share of pixels with data, water share, agreement of the label with the SAR
-def measure(folder):
+def measure(folder: Path) -> dict[str, Any]:
     gt = np.asarray(Image.open(folder / "ground_truth.png"))
     vh = np.asarray(Image.open(folder / "VH.png")).astype(float)
     valid = gt != NO_DATA
@@ -66,15 +68,15 @@ def measure(folder):
 
 
 # N images at random: one per event first, then a second per event, and so on
-def choose(dataset, passed):
+def choose(dataset: str, passed: list[tuple[str, dict[str, Any]]]) -> list[tuple[str, dict[str, Any]]]:
     rng = random.Random(SEED)
-    by_event = collections.defaultdict(list)
+    by_event: collections.defaultdict[str, list[tuple[str, dict[str, Any]]]] = collections.defaultdict(list)
     for item in passed:
         by_event[event_of(dataset, item[0])].append(item)
     events = sorted(by_event)
     for event in events:
         rng.shuffle(by_event[event])
-    picks = []
+    picks: list[tuple[str, dict[str, Any]]] = []
     for round_ in range(N):
         rng.shuffle(events)
         for event in events:
@@ -84,7 +86,7 @@ def choose(dataset, passed):
 
 
 # Replaces data_selected/test/<dataset>/ with copies of the picked images (files in COPIED that exist), only for looking at
-def copy_selected(dataset, image_ids):
+def copy_selected(dataset: str, image_ids: list[str]) -> None:
     shutil.rmtree(COPIES / dataset, ignore_errors=True)
     for image_id in image_ids:
         src, dst = INPUTS / dataset / image_id, COPIES / dataset / image_id
@@ -94,12 +96,12 @@ def copy_selected(dataset, image_ids):
                 shutil.copy2(src / name, dst / name)
 
 
-def main(only=None):
+def main(only: str | None = None) -> None:
     SELECTED.parent.mkdir(exist_ok=True)
-    rows = []
+    rows: list[list[Any]] = []
     for dataset in ([only] if only else DATASETS):
         in_test = test_images(dataset)
-        passed = []
+        passed: list[tuple[str, dict[str, Any]]] = []
         for folder in sorted((INPUTS / dataset).iterdir()):
             if folder.name in in_test:
                 m = measure(folder)

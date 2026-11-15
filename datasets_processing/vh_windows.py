@@ -6,9 +6,11 @@
 import glob
 import json
 import sys
+from collections.abc import Callable, Iterator
 from pathlib import Path
 import numpy as np
 import tifffile
+from numpy.typing import NDArray
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent)) # data.py is one folder up
 from convert_geoid_flood import RAW as GEOID_RAW
 from data import ROOT, VH_WINDOW_DB, s1s2_sar_is_db
@@ -18,14 +20,14 @@ PERCENTILES = (1, 99)
 
 
 # VH in dB of every pixel with SAR data, image by image
-def sen1floods11():
+def sen1floods11() -> Iterator[NDArray[np.float32]]:
     lines = (RAW / "sen1floods11/v1.1/splits/flood_handlabeled/flood_test_data.csv").read_text().split()
     for line in lines:
         vh = tifffile.imread(RAW / "sen1floods11/v1.1/data/flood_events/HandLabeled/S1Hand" / line.split(",")[0])[1]
         yield vh[np.isfinite(vh)]
 
 
-def s1s2_water():
+def s1s2_water() -> Iterator[NDArray[np.float64]]:
     for meta in sorted(glob.glob(str(RAW / "s1s2_water/*/sentinel12_*_meta.json"))):
         with open(meta) as f:
             split = json.load(f)["properties"]["split"]
@@ -40,15 +42,17 @@ def s1s2_water():
         yield vh[valid] / 100
 
 
-def geoid_flood():
+def geoid_flood() -> Iterator[NDArray[np.float64]]:
     for path in sorted(glob.glob(str(GEOID_RAW / "*/s1grd/*_s1grd_post_*.tif"))):
         sar = tifffile.imread(path)
         ok = np.isfinite(sar).all(axis=-1) & (sar > 0).all(axis=-1) & (sar <= 1e3).all(axis=-1) # as convert_geoid_flood.py
         yield 10 * np.log10(sar[..., 1][ok])
 
 
-def main():
-    for name, pixels in (("sen1floods11", sen1floods11), ("s1s2_water", s1s2_water), ("geoid_flood", geoid_flood)):
+def main() -> None:
+    sources: tuple[tuple[str, Callable[[], Iterator[NDArray[np.floating]]]], ...] = (
+        ("sen1floods11", sen1floods11), ("s1s2_water", s1s2_water), ("geoid_flood", geoid_flood))
+    for name, pixels in sources:
         values = np.concatenate(list(pixels()))
         lo, hi = np.percentile(values, PERCENTILES)
         print(f"{name:<14} p{PERCENTILES[0]} {lo:6.1f} dB  p{PERCENTILES[1]} {hi:6.1f} dB  => window ({int(np.floor(lo))}, {int(np.ceil(hi))})"

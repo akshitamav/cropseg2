@@ -10,29 +10,38 @@ import argparse
 import csv
 import math
 import shutil
+from collections.abc import Iterable, Sequence
+from pathlib import Path
+from typing import Any
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image, ImageDraw, ImageFont
 import llm
 import data
-from data import (CALL_METHODS, DATASETS, DRY, OPTICAL, RESULTS, ROOT, VH_WINDOW_DB, check, flood_of, load_samples,
+from data import (CALL_METHODS, DATASETS, DRY, OPTICAL, ROOT, VH_WINDOW_DB, Row, Sample, check, flood_of, load_samples,
                   failed_calls, planned_n, read_rows, result_row, run_dir)
-from masks import PAINT_COLOR, THRESHOLDS, box_mean, extract_water_mask, ground_truth_picture, overlay, score
+from masks import PAINT_COLOR, THRESHOLDS, Thresholds, box_mean, extract_water_mask, ground_truth_picture, overlay, score
 from methods import LOOP_METHODS, METHODS
+
+RESULTS: Path = data.RESULTS # the folder the tables go to (selftest.py points it elsewhere)
 
 
 # ---------------------------------------------------------------- reading the runs
 
 # The result of one method on one image
 class Result:
-    def __init__(self, method, sample, rows, folder):
+    def __init__(self, method: str, sample: Sample, rows: list[Row], folder: Path) -> None:
         self.sample, self.rows = sample, rows
+        self.start: float | None
+        self.noop: float | None
+        self.refused: float | None
         ious = [float(r["iou"]) for r in rows]
         if method in CALL_METHODS: # every call is a new draw, so the mean is the fair number, and all calls are pooled
             self.iou, self.used, self.start, self.n = float(np.mean(ious)), rows, None, len(rows)
         else:
             self.used = [result_row(method, rows)]
             self.iou, self.start = float(self.used[0]["iou"]), ious[0]
-            self.n = planned_n(folder) if method == "voting" else len(rows) - 1 # votes (run.json), or cycles
+            self.n = (planned_n(folder) or 0) if method == "voting" else len(rows) - 1 # votes (run.json), or cycles
             self.start = None if method == "voting" else self.start
         self.best = max(ious) # picked with the ground truth, a ceiling
         loop = method not in CALL_METHODS and method != "voting"
@@ -44,10 +53,11 @@ class Result:
 
 # Why a run is not finished, or None: a run that stopped part way is not a result
 #   call methods: fewer calls than the n it was started for; loop methods: another number of cycles than its n
-def unfinished(method, folder, rows):
+def unfinished(method: str, folder: Path, rows: list[Row]) -> str | None:
     if method == "voting":
         return None
     planned = planned_n(folder) # always there: check() calls a run.json without n stale
+    assert planned is not None, f"{folder}: run.json has no n"
     if method in CALL_METHODS:
         return f"has {len(rows)} of its {planned} calls" if len(rows) < planned else None
     return f"has {len(rows) - 1} of its {planned} cycles" if len(rows) - 1 != planned else None
@@ -55,8 +65,9 @@ def unfinished(method, folder, rows):
 
 # {method: {sample: Result}} of one model and band, and the runs left out because they are stale
 # Runs that stopped part way are left out too, and named
-def load_results(model, band):
-    results, stale = {}, []
+def load_results(model: str, band: str) -> dict[str, dict[Sample, Result]]:
+    results: dict[str, dict[Sample, Result]] = {}
+    stale: list[str] = []
     for method in METHODS:
         for sample in load_samples():
             folder = run_dir(method, band, sample, model)
@@ -73,24 +84,24 @@ def load_results(model, band):
 
 
 # Water in both and water in either of a scores.csv row. Rows from before n_both: worked out from the rounded IoU
-def overlap(row):
+def overlap(row: Row) -> tuple[int, int]:
     n_pred, n_truth, iou = int(row["n_pred"]), int(row["n_truth"]), float(row["iou"])
     both = int(row["n_both"]) if row.get("n_both") not in (None, "") else round(iou * (n_pred + n_truth) / (1 + iou))
     return both, n_pred + n_truth - both
 
 
-def pooled(rows):
+def pooled(rows: list[Row]) -> float:
     pairs = [overlap(r) for r in rows]
     both, either = sum(p[0] for p in pairs), sum(p[1] for p in pairs)
     return both / either if either else 1.0
 
 
-def mean(values, digits=3):
-    values = [v for v in values if v is not None]
-    return f"{np.mean(values):.{digits}f}" if values else "-"
+def mean(values: Iterable[float | None], digits: int = 3) -> str:
+    kept = [v for v in values if v is not None]
+    return f"{np.mean(kept):.{digits}f}" if kept else "-"
 
 
-def models_and_bands(args):
+def models_and_bands(args: argparse.Namespace) -> list[tuple[str, str]]:
     # all real models; the fake model's test runs only when asked for (--model fake), so they never end up in a table
     runs = data.RUNS # read now, not at import: a redirected data.RUNS (selftest.py) is followed
     models = [args.model] if args.model else sorted(p.name for p in runs.iterdir() if p.is_dir() and p.name != "fake") if runs.exists() else []
@@ -109,8 +120,8 @@ def models_and_bands(args):
 #   noop    share of the loop steps that changed nothing (a failed call, an unreadable or refused box); refused = refused boxes only
 #   failed  failed model calls over the images (call methods: failures.csv, retried; loop methods: steps noted "call failed")
 #   dry     on the images with less than DRY water: mean share of the image painted as water (0 = right)
-def summary(args):
-    out = []
+def summary(args: argparse.Namespace) -> None:
+    out: list[list[Any]] = []
     header = ["model", "band", "dataset", "method", "images", "own", "n", "start", "result", "best", "pooled", "wet", "vs_zero",
               "noop", "refused", "failed", "dry"]
     for model, band in models_and_bands(args):
@@ -148,7 +159,7 @@ def summary(args):
     write_csv(RESULTS / "summary.csv", header, out)
 
 
-def write_csv(path, header, rows):
+def write_csv(path: Path, header: list[str], rows: Sequence[Sequence[Any]]) -> None:
     path.parent.mkdir(exist_ok=True)
     with open(path, "w", newline="") as f:
         csv.writer(f).writerows([header, *rows])
@@ -160,7 +171,7 @@ def write_csv(path, header, rows):
 # Mean of a - b over the images, its 95% bootstrap interval and a two-sided sign test
 # Images of one flood are not independent (data.flood_of), so each bootstrap draw takes whole floods, with replacement.
 # The sign test counts single images, so its p is too small when a flood has several images. No correction for the number of tests
-def paired_test(name, a, b, samples):
+def paired_test(name: str, a: Sequence[float], b: Sequence[float], samples: list[Sample]) -> None:
     d = np.asarray(a) - np.asarray(b)
     floods = [(s.dataset, flood_of(s.dataset, s.image_id)) for s in samples]
     keys = sorted(set(floods))
@@ -184,14 +195,19 @@ PICKED_WITH_TRUTH = ("generator_vs_oracle_critic_with_crop_and_paste",)
 FAILED_SHARE_LIMIT = 0.5
 
 
-def compare(name, a, b, samples, test):
+def compare(name: str, a: Sequence[float], b: Sequence[float], samples: list[Sample], test: bool) -> None:
     if test:
         paired_test(name, a, b, samples)
     else:
         print(f"  {name:<46} {np.mean(np.subtract(a, b)):+.3f}  (picked with the truth: a ceiling, no test)")
 
 
-def paired(args):
+def started(result: Result) -> float:
+    assert result.start is not None, "a loop method has its step 0"
+    return result.start
+
+
+def paired(args: argparse.Namespace) -> None:
     for model, band in models_and_bands(args):
         results = load_results(model, band)
         zero = results.get("zero_shot", {})
@@ -210,7 +226,7 @@ def paired(args):
             compare("result minus zero-shot (mean of the calls)", res, zs, samples, test)
             if method == "voting":
                 continue
-            compare("result minus its own start (zero-shot call 1)", res, [mine[s].start for s in samples], samples, test)
+            compare("result minus its own start (zero-shot call 1)", res, [started(mine[s]) for s in samples], samples, test)
             voted = [s for s in samples if s in results.get("voting", {})]
             if len(voted) >= 2:
                 compare(f"result minus majority vote ({len(voted)} images)", [mine[s].iou for s in voted],
@@ -232,7 +248,7 @@ def paired(args):
 
 # (bluer_by, blue_by) of one paint colour: one threshold moved at a time around the one in use (masks.THRESHOLDS), the other kept,
 # so the one in use is always in. Blue has no channel rule (blue_by None), so only bluer_by moves
-def settings(color):
+def settings(color: str) -> Sequence[Thresholds]:
     bluer_by, blue_by = THRESHOLDS[color]
     if blue_by is None:
         return [(bluer_by + d, None) for d in (-5, 0, 5, 10, 15)]
@@ -242,11 +258,12 @@ def settings(color):
 # Only zero_shot and oracle_generator: their calls do not depend on earlier masks. In a loop method the critic saw masks made at
 # the thresholds in use on every step, so masking its last picture again at other thresholds is not what that loop would have done.
 # Report this table, do not pick thresholds from it: it is the test set
-def thresholds(args):
+def thresholds(args: argparse.Namespace) -> None:
     for color in THRESHOLDS: # else the check below would compare nothing and say 0
         if THRESHOLDS[color] not in settings(color):
             raise SystemExit(f"the {color} sweep must include the thresholds the runs use, {THRESHOLDS[color]}")
-    out, mismatches, compared = [], 0, 0
+    out: list[list[Any]] = []
+    mismatches, compared = 0, 0
     for model, band in models_and_bands(args):
         results = load_results(model, band)
         for method in CALL_METHODS:
@@ -265,7 +282,7 @@ def thresholds(args):
     if not out:
         raise SystemExit("no zero_shot or oracle_generator runs yet")
     header = ["model", "band", "method", "dataset", "bluer_by", "blue_by", "images", "mean_iou"]
-    table = {}
+    table: dict[tuple[Any, ...], list[float]] = {}
     for model, band, method, dataset, a, b, _, iou in out:
         table.setdefault((model, band, method, dataset, a, b), []).append(iou)
     rows = [[*k, len(v), round(float(np.mean(v)), 4)] for k, v in sorted(table.items())]
@@ -281,7 +298,7 @@ FIXED_DB = (-18, -20, -22, -24) # from the range used in the literature, all sho
 
 
 # Otsu threshold: the gray level that best splits the pixels into a dark and a bright group (class 0 = levels <= the threshold)
-def otsu(values):
+def otsu(values: NDArray[np.int_]) -> int:
     hist = np.bincount(values, minlength=256).astype(float)
     n, weight, total = hist.sum(), np.cumsum(hist), np.cumsum(hist * np.arange(256))
     between = (total[-1] * weight - total * n) ** 2 / np.maximum(weight * (n - weight), 1e-9)
@@ -291,7 +308,7 @@ def otsu(values):
 # Scores of every baseline on one VH picture (masks.score). The thresholds use only the picture, the label only scores
 # Black = no SAR data or water darker than the window: Otsu picks its threshold without the black pixels, all baselines call black water
 # smoothed: mean over 5 x 5 pixels with SAR data first, so speckle does not make single dark pixels
-def baseline_scores(sample, smoothed):
+def baseline_scores(sample: Sample, smoothed: bool) -> dict[str, dict[str, Any]]:
     pic = np.asarray(sample.image("VH").convert("L")).astype(float)
     has_sar = pic > 0
     if smoothed:
@@ -305,11 +322,11 @@ def baseline_scores(sample, smoothed):
 
 
 # Per dataset: mean IoU, pooled IoU and the mean IoU on the images with at least DRY water, as in summary
-def baseline(args):
+def baseline(args: argparse.Namespace) -> None:
     samples = load_samples()
     results = {(s, smoothed): baseline_scores(s, smoothed) for s in samples for smoothed in (False, True)}
     names = list(next(iter(results.values())))
-    out = []
+    out: list[list[Any]] = []
     for name in names:
         for smoothed in (False, True):
             for dataset in DATASETS:
@@ -327,7 +344,7 @@ def baseline(args):
 # ---------------------------------------------------------------- gallery
 
 GALLERY = ROOT / "results_gallery"
-CAPTIONS = {
+CAPTIONS: dict[str, str] = {
     "zero_shot": "Zero-shot, call 1 shown, IoU = mean of {n} calls",
     "voting": "Majority vote of the zero-shot calls",
     "self_refine": "Self-refine: the model fixes its own attempt ({n} rounds)",
@@ -349,9 +366,9 @@ Methods with "oracle" see the truth, so they are ceilings and cannot be used on 
 """
 
 
-def montage(panels):
+def montage(panels: list[tuple[Image.Image, str]]) -> Image.Image:
     font = ImageFont.load_default(size=13)
-    pictures = [p.resize((PANEL, round(PANEL * p.height / p.width)), Image.LANCZOS) for p, _ in panels]
+    pictures = [p.resize((PANEL, round(PANEL * p.height / p.width)), Image.Resampling.LANCZOS) for p, _ in panels]
     cell = max(p.height for p in pictures) + CAPTION
     sheet = Image.new("RGB", (COLUMNS * PANEL, -(-len(panels) // COLUMNS) * cell), "white")
     draw = ImageDraw.Draw(sheet)
@@ -370,14 +387,15 @@ def montage(panels):
     return sheet
 
 
-def gallery(args):
+def gallery(args: argparse.Namespace) -> None:
     model = args.model or llm.MODELS["gemini"]
     for band in [args.band] if args.band else ("VH", OPTICAL):
         shutil.rmtree(GALLERY / band, ignore_errors=True) # only the band being rebuilt
         results = load_results(model, band)
         if not results:
             continue
-        table, found = [], [m for m in METHODS if m in results]
+        table: list[dict[str, Any]] = []
+        found = [m for m in METHODS if m in results]
         for sample in load_samples():
             folder = GALLERY / band / sample.dataset / sample.image_id
             folder.mkdir(parents=True)
@@ -419,7 +437,7 @@ def gallery(args):
         print(f"written to {GALLERY}")
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Tables and pictures from the saved runs, no model calls")
     parser.add_argument("what", choices=["summary", "paired", "thresholds", "baseline", "gallery"])
     parser.add_argument("--model", help="the model folder in runs/ (default: all models except fake; gallery: the default Gemini model)")

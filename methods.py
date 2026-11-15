@@ -4,21 +4,23 @@
 # The prompts are in prompts.py. They say "blue": for the optical pictures run.py swaps it for magenta and the SAR words for optical ones
 import hashlib
 import re
+from collections.abc import Callable
+from typing import Protocol
 import numpy as np
 from PIL import Image
 import llm
-from data import OPTICAL, Run, StaleRun, check, fingerprint, planned_n, read_rows, run_dir
-from masks import extract_water_mask, ground_truth_picture, score
+from data import OPTICAL, Run, Sample, StaleRun, check, fingerprint, planned_n, read_rows, run_dir
+from masks import Labels, extract_water_mask, ground_truth_picture, score
 from prompts import (BOX_CRITIC_PROMPT, CRITIC_PROMPT, CROP_PROMPT, FIX_PROMPT, GENERATOR_PROMPT, OPTICAL_PICTURE, ORACLE_CRITIC_PROMPT,
                      ORACLE_GENERATOR_PROMPT, SELF_REFINE_PROMPT, SIZE_NOTE, ZERO_SHOT_PROMPT, optical_swaps)
 
 
 # The prompts of this file for the optical picture of a dataset: water is painted magenta (water can be blue in the picture),
 # and the SAR words become the optical ones (prompts.optical_swaps). Stops if a SAR word is left
-def optical_prompt(dataset):
+def optical_prompt(dataset: str) -> Callable[[str], str]:
     swaps = optical_swaps(*OPTICAL_PICTURE[dataset])
 
-    def rewrite(prompt):
+    def rewrite(prompt: str) -> str:
         prompt = re.sub(r"\bblue\b", "magenta", prompt) # first, the water descriptions say blue on purpose
         for old, new in swaps:
             prompt = prompt.replace(old, new)
@@ -30,7 +32,7 @@ def optical_prompt(dataset):
 # ---------------------------------------------------------------- zero_shot, voting, oracle_generator
 
 # zero_shot: n independent calls of one prompt, saved calls are kept (redo starts over). The baseline of every other method
-def zero_shot(sample, band, n, redo=False):
+def zero_shot(sample: Sample, band: str, n: int, redo: bool = False) -> None:
     run = Run("zero_shot", band, sample, resume=not redo, depends={"n": n})
     for call in range(len(run.rows) + 1, n + 1):
         run.add(call, painted=retried(run, call, lambda: llm.paint(ZERO_SHOT_PROMPT, [run.input], run.input.size)))
@@ -39,7 +41,7 @@ def zero_shot(sample, band, n, redo=False):
 # One call of a call method. A failed model call (llm.CallFailed) is written to failures.csv, so the failure rate can be reported, and
 # the call is made again: the image gets its n calls, and one failed call does not give up the image. llm.MAX_FAILS_IN_A_ROW failed
 # calls in a row do (llm.ServiceDown, also written). Any other error is a bug in our code: it is not logged as a model failure
-def retried(run, call, make):
+def retried[T](run: Run, call: int, make: Callable[[], T]) -> T:
     while True:
         try:
             return make()
@@ -52,7 +54,7 @@ def retried(run, call, make):
 
 # The start of every loop method = zero-shot call 1 of the same image. zero_shot must be run first: making call 1 here would leave a
 # one-call zero-shot run that looks finished (its n would be 1), and the loops would be compared against a single call
-def first_attempt(sample, band):
+def first_attempt(sample: Sample, band: str) -> Image.Image:
     folder = run_dir("zero_shot", band, sample)
     if not (folder / "step_1_output.png").exists():
         raise RuntimeError("no zero-shot call 1 for this image: run zero_shot first, it is the start of every loop method")
@@ -62,7 +64,7 @@ def first_attempt(sample, band):
 
 
 # voting: no calls. A pixel is water if more than half of the saved zero-shot calls say so (a tie is land)
-def voting(sample, band, n, redo=False):
+def voting(sample: Sample, band: str, n: int, redo: bool = False) -> None:
     folder = run_dir("zero_shot", band, sample)
     rows = read_rows(folder)
     if not rows:
@@ -85,7 +87,7 @@ def voting(sample, band, n, redo=False):
 # oracle_generator: the generator is shown the true mask and only has to paint it, n independent calls
 #   IoU near 1: the generator draws what it is shown, so what the oracle critic methods lose is in the words
 #   IoU far from 1: even a perfect instruction is not drawn well, the generator is the limit
-def oracle_generator(sample, band, n, redo=False):
+def oracle_generator(sample: Sample, band: str, n: int, redo: bool = False) -> None:
     run = Run("oracle_generator", band, sample, resume=not redo, depends={"n": n})
     truth = ground_truth_picture(run.gt)
     for call in range(len(run.rows) + 1, n + 1):
@@ -97,7 +99,7 @@ def oracle_generator(sample, band, n, redo=False):
 # One call inside a loop. A failed model call (llm.CallFailed: no picture, an unreadable picture, an API error) becomes a step that
 # changes nothing, noted in scores.csv: failing the whole image would drop exactly the images the model struggles with.
 # Only CallFailed is caught: a bug in our own code crashes the image loudly, and llm.StopRun stops the run
-def tried(call):
+def tried[T](call: Callable[[], T]) -> tuple[T | None, str | None]:
     try:
         return call(), None
     except llm.CallFailed as e:
@@ -105,11 +107,11 @@ def tried(call):
 
 
 # Saves a step that kept the current picture
-def unchanged(run, step, current, note, text=None):
+def unchanged(run: Run, step: int, current: Image.Image, note: str, text: str | None = None) -> None:
     run.add(step, mask=extract_water_mask(run.input, current, color=run.color), text=text, note=note)
 
 
-def start_loop(method, sample, band, n):
+def start_loop(method: str, sample: Sample, band: str, n: int) -> tuple[Run, Image.Image]:
     current = first_attempt(sample, band)
     run = Run(method, band, sample, depends={"start": fingerprint(current), "n": n})
     first = read_rows(run_dir("zero_shot", band, sample))[0] # step 0 is that call's picture
@@ -119,34 +121,37 @@ def start_loop(method, sample, band, n):
 
 
 # self_refine: the model sees the input and its last attempt and makes a better one, n times
-def self_refine(sample, band, n, redo=False):
+def self_refine(sample: Sample, band: str, n: int, redo: bool = False) -> None:
     run, current = start_loop("self_refine", sample, band, n)
     for step in range(1, n + 1):
         new, failed = tried(lambda: llm.paint(SELF_REFINE_PROMPT, [run.input, current], run.input.size))
         if failed:
             unchanged(run, step, current, failed)
         else:
+            assert new is not None # no error, so there is a picture
             current = new
             run.add(step, painted=current)
 
 
 # generator_vs_critic: each cycle the critic writes a critique, the generator paints again from the words only
 # (not the attempt): can written feedback alone steer it
-def generator_vs_critic(sample, band, n, redo=False):
+def generator_vs_critic(sample: Sample, band: str, n: int, redo: bool = False) -> None:
     run, current = start_loop("generator_vs_critic", sample, band, n)
     for cycle in range(1, n + 1):
         critique, failed = tried(lambda: llm.ask(CRITIC_PROMPT, [run.input, current]))
         if not failed:
+            assert critique is not None # no error, so there is a critique
             new, failed = tried(lambda: llm.paint(GENERATOR_PROMPT, [run.input], run.input.size, critique=critique))
         if failed:
             unchanged(run, cycle, current, failed, critique)
         else:
+            assert new is not None
             current = new
             run.add(cycle, painted=current, text=critique)
 
 
 # One fix from a box critic, `shown` = the generator's last picture. truth=None: the critic without the ground truth
-def ask_box_critic(image, shown, truth=None):
+def ask_box_critic(image: Image.Image, shown: Image.Image, truth: Labels | None = None) -> str:
     if truth is None:
         return llm.ask(BOX_CRITIC_PROMPT + SIZE_NOTE.format(w=image.width, h=image.height), [image, shown])
     return llm.ask(ORACLE_CRITIC_PROMPT + SIZE_NOTE.format(w=image.width, h=image.height), [image, shown, ground_truth_picture(truth)])
@@ -154,15 +159,17 @@ def ask_box_critic(image, shown, truth=None):
 
 # generator_vs_oracle_critic: like generator_vs_critic, but the critic also sees the ground truth and names ONE fix with a box
 # (several fixes at once contradicted each other in earlier runs). The generator only gets the words
-def generator_vs_oracle_critic(sample, band, n, redo=False):
+def generator_vs_oracle_critic(sample: Sample, band: str, n: int, redo: bool = False) -> None:
     run, current = start_loop("generator_vs_oracle_critic", sample, band, n)
     for cycle in range(1, n + 1):
         fix, failed = tried(lambda: ask_box_critic(run.input, current, run.gt))
         if not failed:
+            assert fix is not None
             new, failed = tried(lambda: llm.paint(FIX_PROMPT, [run.input], run.input.size, fix=fix))
         if failed:
             unchanged(run, cycle, current, failed, fix)
         else:
+            assert new is not None
             current = new
             run.add(cycle, painted=current, text=fix)
 
@@ -191,7 +198,7 @@ SEND_SIDE = 512 # crops are enlarged to this before sending, models do better wi
 #     size (other units), anything else unreadable. A refused box is a step that changes nothing; analyze.py reports the rate
 #   - Not catchable: a 0..1000 box whose numbers all fall inside the image. A high refusal rate is the warning sign
 NUMBER = r"(?<![\w.])-?\d+(?:\.\d+)?(?!\w)" # a number standing alone: not the 2 of box_2d or the 1 of x1
-LABELS = {"x1": "x1", "xmin": "x1", "x_min": "x1", "y1": "y1", "ymin": "y1", "y_min": "y1",
+LABELS: dict[str, str] = {"x1": "x1", "xmin": "x1", "x_min": "x1", "y1": "y1", "ymin": "y1", "y_min": "y1",
           "x2": "x2", "xmax": "x2", "x_max": "x2", "y2": "y2", "ymax": "y2", "y_max": "y2",
           "x": "x", "y": "y", "width": "width", "height": "height"}
 TOKEN = re.compile(rf"\b(x_?min|y_?min|x_?max|y_?max|[xy][12]|[xy]|width|height)\b|({NUMBER})", re.I)
@@ -207,7 +214,7 @@ THOUSANDS = re.compile(r"\d,\d{3}(?!\d)") # "1,000": a thousands comma, or numbe
 # One box: the text after a box word (keyword) or, with no box word anywhere, the whole reply (keyword None)
 # keyword only matters for box_2d now; unnamed numbers are refused wherever they stand
 # => ((x1, y1, x2, y2) as floats, None) or (None, why it cannot be read)
-def read_box(part, keyword):
+def read_box(part: str, keyword: str | None) -> tuple[tuple[float, float, float, float] | None, str | None]:
     if keyword and keyword.lower() == "box_2d":
         return None, "box_2d is Gemini's own 0..1000 format, not pixels: refused"
     if THOUSANDS.search(part): # "x1=1,000" would be read as 1, and "(100,200)" cannot be told from it
@@ -215,7 +222,9 @@ def read_box(part, keyword):
     if match := FROM_TO.search(part):
         a, b, c, d = (float(v) for v in match.groups())
         return (a, c, b, d), None
-    named, waiting, unnamed = {}, [], 0
+    named: dict[str, float] = {}
+    waiting: list[str] = []
+    unnamed = 0
     for label, number in TOKEN.findall(part):
         if label:
             waiting.append(LABELS[label.lower()])
@@ -225,7 +234,7 @@ def read_box(part, keyword):
                 return None, f"the box names {name} twice"
             named[name] = float(number)
             if set(named) == {"x1", "y1", "x2", "y2"}:
-                return tuple(named[k] for k in ("x1", "y1", "x2", "y2")), None
+                return (named["x1"], named["y1"], named["x2"], named["y2"]), None
             if set(named) == {"x", "y", "width", "height"}:
                 return (named["x"], named["y"], named["x"] + named["width"], named["y"] + named["height"]), None
         else:
@@ -236,7 +245,7 @@ def read_box(part, keyword):
 
 
 # The critic's text => (("ADD" or "REMOVE", (x1, y1, x2, y2)), None), or (None, why it cannot be used)
-def parse_critique(text, w, h):
+def parse_critique(text: str, w: int, h: int) -> tuple[tuple[str, tuple[int, int, int, int]] | None, str | None]:
     text = re.sub(r"(\d)\s*px\b", r"\1", text, flags=re.I) # "x1=10px", "1000 px": pixels are what the prompt asks for
     actions = list(ACTION.finditer(text))
     if not actions:
@@ -244,7 +253,7 @@ def parse_critique(text, w, h):
     sizes = IMAGE_SIZE.findall(text)
     if sizes and tuple(float(v) for v in sizes[-1]) != (w, h):
         return None, f"the critic's image size {sizes[-1][0]} x {sizes[-1][1]} is not {w} x {h} (other units): refused"
-    def after(word): # the text a box word introduces: up to the next ImageSize, Action or Region
+    def after(word: re.Match[str]) -> str: # the text a box word introduces: up to the next ImageSize, Action or Region
         stop = BOX_END.search(text, word.end())
         return text[word.end():stop.start() if stop else len(text)]
     words = list(BOX_WORD.finditer(text))
@@ -269,7 +278,7 @@ def parse_critique(text, w, h):
 
 # The crop box: the smallest square that holds the box plus the margin (at least MIN_SIDE), moved, not cut, to stay inside the
 # image. If the image is too narrow for the square, the box plus the margin
-def crop_box(box, w, h):
+def crop_box(box: tuple[int, int, int, int], w: int, h: int) -> tuple[int, int, int, int]:
     grown = (max(box[0] - CROP_MARGIN, 0), max(box[1] - CROP_MARGIN, 0), min(box[2] + CROP_MARGIN, w), min(box[3] + CROP_MARGIN, h))
     side = max(grown[2] - grown[0], grown[3] - grown[1], MIN_SIDE)
     if side > min(w, h):
@@ -281,15 +290,15 @@ def crop_box(box, w, h):
 
 # The model's painted tile of one crop, at the crop's size. The crop is enlarged to SEND_SIDE before it is sent (models do better
 # with a bigger picture); llm.paint resizes the reply back to the crop's size and says so
-def paint_crop(crop):
-    sent = crop.resize((SEND_SIDE, round(SEND_SIDE * crop.height / crop.width)), Image.BICUBIC)
+def paint_crop(crop: Image.Image) -> Image.Image:
+    sent = crop.resize((SEND_SIDE, round(SEND_SIDE * crop.height / crop.width)), Image.Resampling.BICUBIC)
     return llm.paint(CROP_PROMPT, [sent], crop.size)
 
 
 # One fix: reads the critic's box, paints its crop again, pastes the tile into the picture. Returns the new picture and a note
 # for scores.csv. The picture stays as it was if the box cannot be read, or if the crop call failed (counted as a step that changed
 # nothing, not as a failed image: failing the image would leave out exactly the images with thin water)
-def apply_fix(run, step, current, words):
+def apply_fix(run: Run, step: int, current: Image.Image, words: str) -> tuple[Image.Image, str]:
     image = run.input
     parsed, why = parse_critique(words, *image.size)
     if parsed is None:
@@ -299,7 +308,7 @@ def apply_fix(run, step, current, words):
     crop = image.crop(square)
     run.save(f"step_{step}_crop.png", crop)
     tile, failed = tried(lambda: paint_crop(crop))
-    if failed:
+    if failed or tile is None:
         return current, f"{action} box={box}: crop {failed}"
     current = current.copy()
     current.paste(tile, square[:2])
@@ -307,23 +316,33 @@ def apply_fix(run, step, current, words):
 
 
 # generator_vs_critic_with_crop_and_paste: the critic sees only the input and the current picture, no rollback (it needs the score)
-def generator_vs_critic_with_crop_and_paste(sample, band, n, redo=False):
+def generator_vs_critic_with_crop_and_paste(sample: Sample, band: str, n: int, redo: bool = False) -> None:
     run, current = start_loop("generator_vs_critic_with_crop_and_paste", sample, band, n)
     for step in range(1, n + 1):
         words, failed = tried(lambda: ask_box_critic(run.input, current))
-        current, note = (current, failed) if failed else apply_fix(run, step, current, words)
+        if failed:
+            note = failed
+        else:
+            assert words is not None
+            current, note = apply_fix(run, step, current, words)
         run.add(step, painted=current, text=words, note=note)
 
 
 # generator_vs_oracle_critic_with_crop_and_paste: the critic sees the ground truth, and a worse step is rolled back.
 # Every edit is saved and scored, even a worse one. Its result is its best step (data.result_row), never below its start
-def generator_vs_oracle_critic_with_crop_and_paste(sample, band, n, redo=False):
+def generator_vs_oracle_critic_with_crop_and_paste(sample: Sample, band: str, n: int, redo: bool = False) -> None:
     run, current = start_loop("generator_vs_oracle_critic_with_crop_and_paste", sample, band, n)
-    iou_of = lambda picture: score(run.gt, extract_water_mask(run.input, picture, color=run.color))["iou"]
+
+    def iou_of(picture: Image.Image) -> float:
+        return float(score(run.gt, extract_water_mask(run.input, picture, color=run.color))["iou"])
     best, best_iou = current, iou_of(current)
     for step in range(1, n + 1):
         words, failed = tried(lambda: ask_box_critic(run.input, current, run.gt))
-        current, note = (current, failed) if failed else apply_fix(run, step, current, words)
+        if failed:
+            note = failed
+        else:
+            assert words is not None
+            current, note = apply_fix(run, step, current, words)
         iou = iou_of(current)
         run.add(step, painted=current, text=words, note=note + (" -> worse, rolled back" if iou < best_iou else ""))
         if iou > best_iou:
@@ -332,12 +351,17 @@ def generator_vs_oracle_critic_with_crop_and_paste(sample, band, n, redo=False):
             current = best
 
 
-METHODS = {f.__name__: f for f in (zero_shot, voting, self_refine, generator_vs_critic, generator_vs_critic_with_crop_and_paste,
+
+class Method(Protocol): # every method above
+    def __call__(self, sample: Sample, band: str, n: int, redo: bool = False) -> None: ...
+
+
+METHODS: dict[str, Method] = {f.__name__: f for f in (zero_shot, voting, self_refine, generator_vs_critic, generator_vs_critic_with_crop_and_paste,
                                     generator_vs_oracle_critic, generator_vs_oracle_critic_with_crop_and_paste, oracle_generator)}
 LOOP_METHODS = [m for m in METHODS if m not in ("zero_shot", "voting", "oracle_generator")]
 
 # The prompts each method sends, for the fingerprint in run.json (data.check: a run made with other prompts is stale)
-PROMPTS = {
+PROMPTS: dict[str, list[str]] = {
     "zero_shot": [ZERO_SHOT_PROMPT], "voting": [], "self_refine": [SELF_REFINE_PROMPT],
     "generator_vs_critic": [CRITIC_PROMPT, GENERATOR_PROMPT],
     "generator_vs_critic_with_crop_and_paste": [BOX_CRITIC_PROMPT, SIZE_NOTE.format(w="W", h="H"), CROP_PROMPT],
@@ -349,6 +373,6 @@ PROMPTS = {
 
 # Fingerprint of the exact prompt text a method sends for one band and dataset (optical: after the word swap).
 # The critic's own words, filled in at run time, are not part of it
-def prompt_fingerprint(method, band, dataset):
+def prompt_fingerprint(method: str, band: str, dataset: str) -> str:
     rewrite = optical_prompt(dataset) if band == OPTICAL else (lambda prompt: prompt)
     return hashlib.sha256("\n".join(rewrite(p) for p in PROMPTS[method]).encode()).hexdigest()[:16]

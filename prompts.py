@@ -3,6 +3,11 @@
 # The prompts say SAR and blue: for the optical pictures run.py swaps in magenta and the optical words (methods.optical_prompt,
 # with OPTICAL_PICTURE and optical_swaps below)
 
+ALL_GENERATORS_FINAL_INSTRUCTION = (
+    "Do not add blue anywhere that there is not an indication of water."
+    "Return an image of exactly the dimensions that were provided as an input."
+)
+
 
 # zero_shot (and so the start of every loop method, which is zero-shot call 1): one picture in, the painted picture back.
 # Also calibrate_reader.py, on the 10 calibration pictures. The same water hint and size request as every other painting prompt,
@@ -102,14 +107,14 @@ OUTLINE_NOTE = (
 
 
 # The optical pictures: how each dataset's picture looks (bands in datasets_processing/export_optical.py): (picture, water)
-OPTICAL_PICTURE = {
+OPTICAL_PICTURE: dict[str, tuple[str, str]] = {
     "sen1floods11": ("false-colour SWIR-NIR-red", "dark blue or black"),
     "s1s2_water": ("false-colour SWIR-NIR-green", "dark blue or black"),
     "geoid_flood": ("true-colour", "dark blue, green, brown or black"),
 }
 
 # The SAR words of the prompts above and the optical words that replace them, in this order (after blue -> magenta)
-def optical_swaps(picture, water):
+def optical_swaps(picture: str, water: str) -> list[tuple[str, str]]:
     return [
         ("(radar backscatter, water looks dark and smooth)", f"({picture}, water looks {water})"),
         ("(water looks dark and smooth)", f"({picture}, water looks {water})"),

@@ -24,7 +24,7 @@ OUT = Path("/big/datasets/geoid_flood_converted_paper")
 
 
 # Converts the image tiles of one whole image, image tiles that are done are skipped (unless redo)
-def convert_image(job):
+def convert_image(job: tuple[Path, Path, bool]) -> None:
     label_tif, out, redo = job
     image = label_tif.name.removesuffix("_label.tif")
     post = sorted(glob.glob(str(label_tif.parent.parent / "s1grd" / f"{image}_s1grd_post_*.tif")))
@@ -50,11 +50,11 @@ def convert_image(job):
                                     sar_nodata=sar_nodata[tile],
                                     label_nodata=label_nodata[tile],
                                     region=f"{x},{y},{TILE},{TILE}",
-                                    **structuring.vh_window("geoid_flood"))
+                                    **structuring.vh_window("geoid_flood"))  # type: ignore[arg-type] # the graph values cannot be named like convert's own options
                 structuring.save_ground_truth(label[tile] == 1, nodata, permanent)
 
 
-def main():
+def main() -> None:
     p = argparse.ArgumentParser(description="GEOID-Flood held-out images => 512 x 512 PNG image tiles")
     p.add_argument("--raw", type=Path, default=RAW)
     p.add_argument("--out", type=Path, default=OUT)

@@ -15,19 +15,26 @@ import json
 import math
 import re
 import time
+from collections.abc import Callable
 from functools import cache
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 import numpy as np
 from PIL import Image
 from masks import overlay, polygons_to_mask
 from prompts import OUTLINE_NOTE
 
-MODELS = {"gemini": "gemini-nano-banana-2.1", "chatgpt": "gpt-4o", "claude": "claude-opus-5-5", "fake": "fake"}
+if TYPE_CHECKING: # LangChain is only loaded on the first call, these are for the type checker only
+    from langchain_core.language_models import LanguageModelInput
+    from langchain_core.messages import AIMessage
+    from langchain_core.runnables import Runnable
+
+MODELS: dict[str, str] = {"gemini": "gemini-nano-banana-2.1", "chatgpt": "gpt-4o", "claude": "claude-opus-5-5", "fake": "fake"}
 PROVIDERS = tuple(MODELS)
-provider = "gemini" # the one in use
+provider: str = "gemini" # the one in use
 MAX_SIDE = 1536 # bigger images are shrunk before sending (the output says so; the 60 test images are 512 x 512)
 paint_color = "blue" # the colour the water is painted in (masks.COLORS), run.py sets magenta for the optical pictures
-rewrite = None # a function applied to every prompt before it is sent, run.py sets one for the optical pictures
+rewrite: Callable[[str], str] | None = None # a function applied to every prompt before it is sent, run.py sets one for the optical pictures
 last_model_version = "" # the model version the last reply reported (response_metadata["model_name"]), data.Run saves it per step
 last_reply = "" # the file format, mode and size of the last picture a model sent (e.g. "PNG RGB 1024x1024"), data.Run saves it per
                 # step: a JPEG blurs the painted edges, an RGBA one is read without its transparency, and the bytes are not kept
@@ -60,7 +67,7 @@ MAX_FAILS_IN_A_ROW = 5
 fails_in_a_row = 0
 
 # Chooses the provider, and optionally another model of that provider (e.g. gemini-3.1-flash-image)
-def use(name, model=None):
+def use(name: str, model: str | None = None) -> None:
     global provider
     if name not in PROVIDERS:
         raise ValueError(f"unknown provider '{name}', use one of {PROVIDERS}")
@@ -69,12 +76,12 @@ def use(name, model=None):
         MODELS[name] = model
 
 # The model in use, data.py puts it in the results path
-def model_name():
+def model_name() -> str:
     return MODELS[provider]
 
 # The LangChain chat model of a provider and model name, draws=True means it may answer with a picture
 @cache
-def chat_model(name, model, draws):
+def chat_model(name: str, model: str, draws: bool) -> Runnable[LanguageModelInput, AIMessage]:
     from dotenv import load_dotenv
     load_dotenv(Path(__file__).resolve().parent / ".env") # the API keys
     if name == "gemini":
@@ -87,20 +94,20 @@ def chat_model(name, model, draws):
         # google-genai 2.33.0 types.ImageConfig), so its format is only recorded (last_reply)
         return chat.bind_tools([{"type": "image_generation", "quality": "medium", "output_format": "png"}]) if draws else chat
     from langchain_anthropic import ChatAnthropic
-    return ChatAnthropic(model=model, max_tokens=16000, max_retries=3)
+    return ChatAnthropic(model=model, max_tokens=16000, max_retries=3) # type: ignore[call-arg] # pydantic aliases: the fields are model_name and max_tokens_to_sample
 
 # Shrinks an image if its long side is above MAX_SIDE
-def shrink(image):
+def shrink(image: Image.Image) -> Image.Image:
     scale = MAX_SIDE / max(image.size)
     if scale >= 1:
         return image
     print(f"    input {image.width}x{image.height} shrunk to {round(image.width * scale)}x{round(image.height * scale)} before sending", flush=True)
-    return image.resize((round(image.width * scale), round(image.height * scale)), Image.LANCZOS)
+    return image.resize((round(image.width * scale), round(image.height * scale)), Image.Resampling.LANCZOS)
 
 # The errors the providers' libraries raise for a failed call (API, quota, network), checked in the installed versions:
 # google-genai, langchain-google-genai and langchain-core wrap Gemini's; openai and anthropic have one base each; httpx = network.
 # Only these become CallFailed: any other error (a TypeError from how we built the message, ...) is a bug in our code and crashes
-def provider_errors():
+def provider_errors() -> tuple[type[Exception], ...]:
     import anthropic
     import google.genai.errors
     import httpx
@@ -111,10 +118,10 @@ def provider_errors():
             httpx.HTTPError)
 
 # Sends the images and then the prompt, returns the model's reply
-def send(prompt, images, draws):
+def send(prompt: str, images: list[Image.Image], draws: bool) -> AIMessage:
     global last_model_version
     from langchain_core.messages import HumanMessage
-    parts = []
+    parts: list[str | dict[Any, Any]] = []
     for image in images:
         buffer = io.BytesIO()
         shrink(image).save(buffer, format="PNG")
@@ -134,15 +141,16 @@ def send(prompt, images, draws):
                 raise CallFailed(f"{type(e).__name__}: {e}") from e
             print(f"    rate limited, waiting {wait} s", flush=True)
             time.sleep(wait)
+    raise AssertionError("not reached: the last wait is None, and that pass returns or raises")
 
 # The prompt as it is sent: the template with the SAR words swapped (run.py, optical pictures), THEN the values put in.
 # So a critic's words passed in `fill` are sent as the critic wrote them
-def prompt_of(template, fill):
+def prompt_of(template: str, fill: dict[str, str]) -> str:
     template = rewrite(template) if rewrite else template
     return template.format(**fill) if fill else template
 
 # Runs one call, counting failed calls in a row (MAX_FAILS_IN_A_ROW). Errors other than CallFailed pass through uncounted
-def counted(call):
+def counted[T](call: Callable[[], T]) -> T:
     global fails_in_a_row
     try:
         result = call()
@@ -156,11 +164,11 @@ def counted(call):
 
 # Text answer to a question about the images, all text parts of the reply (Gemini can split one answer into several;
 # keeping only the last one cut answers short. The critic parsers take the last box if a draft comes first)
-def ask(template, images, **fill):
+def ask(template: str, images: list[Image.Image], **fill: str) -> str:
     prompt = prompt_of(template, fill)
     return counted(lambda: ask_as_is(prompt, images))
 
-def ask_as_is(prompt, images):
+def ask_as_is(prompt: str, images: list[Image.Image]) -> str:
     global last_model_version
     if provider == "fake":
         last_model_version = "fake"
@@ -181,7 +189,7 @@ FAKE_ANSWERS = [ # the critic's answers in turn, (x1, y1, x2, y2) filled in. Eve
     "Draft: Action: REMOVE BoundingBox: x1=1, y1=1, x2=9, y2=9\n\nFinal:\nAction: ADD\nBoundingBox: x1={x1}, y1={y1}, x2={x2}, y2={y2}",
 ]
 
-def fake_answer(size):
+def fake_answer(size: tuple[int, int]) -> str:
     n = next(fake_asks)
     if n % 9 == 0:
         raise CallFailed("fake critic call failed")
@@ -189,7 +197,7 @@ def fake_answer(size):
     return FAKE_ANSWERS[n % len(FAKE_ANSWERS)].format(x1=w // 5, y1=h // 4, x2=w // 3, y2=h // 2, w=w, h=h)
 
 # The darkest 15 to 35% of the first image painted, a different share on every call like a real model
-def fake_picture(images, size):
+def fake_picture(images: list[Image.Image], size: tuple[int, int]) -> Image.Image:
     n = next(fake_paints)
     if n % 7 == 0:
         raise CallFailed("fake answered without a picture")
@@ -203,7 +211,7 @@ def fake_picture(images, size):
     return picture
 
 # The picture in a reply. Each provider puts it in a different place in the reply
-def find_picture(reply):
+def find_picture(reply: AIMessage) -> bytes:
     blocks = reply.content if isinstance(reply.content, list) else []
     blocks = [b for b in blocks if isinstance(b, dict)] + reply.additional_kwargs.get("tool_outputs", [])
     for block in blocks:
@@ -216,22 +224,27 @@ def find_picture(reply):
     raise CallFailed(f"{provider} answered without a picture")
 
 # Claude: asks for outlines of the water, fills them in, returns the first image with the water in our colour
-def paint_with_outlines(prompt, images):
+def paint_with_outlines(prompt: str, images: list[Image.Image]) -> Image.Image:
     first = images[0]
     sent = shrink(first)
     text = ask_as_is(OUTLINE_NOTE.format(w=sent.width, h=sent.height) + prompt, images) # prompt is filled in already
     grow = first.width / sent.width # the coordinates are for the shrunk image, this brings them back
 
-    def point(x, y): # two numbers (or numbers written as text; not true/false), finite, inside the picture (2 px slack, as for boxes)
+    def point(x: Any, y: Any) -> list[float]: # two numbers (or numbers written as text; not true/false), finite, inside the picture (2 px slack, as for boxes)
         if isinstance(x, bool) or isinstance(y, bool):
             raise ValueError(f"point ({x!r}, {y!r}) is not two numbers")
         x, y = float(x), float(y)
         if not (math.isfinite(x) and math.isfinite(y) and -2 <= x <= sent.width + 2 and -2 <= y <= sent.height + 2):
             raise ValueError(f"point ({x}, {y}) is not inside the {sent.width} x {sent.height} picture")
         return [x * grow, y * grow]
-    original_size = lambda shapes: [[point(x, y) for x, y in shape] for shape in shapes]
+
+    def original_size(shapes: list[list[list[Any]]]) -> list[list[list[float]]]:
+        return [[point(x, y) for x, y in shape] for shape in shapes]
     try: # anything malformed (no JSON, no polygons, points that are not two numbers) is a failed call, not a crash
-        answer = json.loads(re.search(r"\{.*\}", text, re.S).group(0)) # the JSON part, even if there are words around it
+        found = re.search(r"\{.*\}", text, re.S) # the JSON part, even if there are words around it
+        if found is None:
+            raise ValueError("no JSON in the answer")
+        answer = json.loads(found.group(0))
         holes = answer.get("holes")
         holes = [] if holes is None else holes # missing or null: none; {} or "" are not a list and are refused below
         if not isinstance(answer.get("polygons"), list) or not isinstance(holes, list):
@@ -247,11 +260,11 @@ def paint_with_outlines(prompt, images):
 # Picture back with the water painted. It is used as the model sent it, except: when it is not `size` (the input's size, or the
 # crop's), it is resized to `size` so it can be compared pixel by pixel with the input, and the output says so. Nothing else is
 # done to it (converting to RGB only reads its colours, a picture with transparency is read without it: last_reply has its mode)
-def paint(template, images, size, **fill):
+def paint(template: str, images: list[Image.Image], size: tuple[int, int], **fill: str) -> Image.Image:
     prompt = prompt_of(template, fill)
     return counted(lambda: draw(prompt, images, size))
 
-def draw(prompt, images, size):
+def draw(prompt: str, images: list[Image.Image], size: tuple[int, int]) -> Image.Image:
     global last_model_version, last_reply
     if provider == "claude":
         picture = paint_with_outlines(prompt, images)
@@ -271,5 +284,5 @@ def draw(prompt, images, size):
     picture = picture.convert("RGB")
     if picture.size != size:
         print(f"    the model's picture is {picture.width}x{picture.height}, resized to {size[0]}x{size[1]} to compare it with the input", flush=True)
-        picture = picture.resize(size, Image.BILINEAR)
+        picture = picture.resize(size, Image.Resampling.BILINEAR)
     return picture

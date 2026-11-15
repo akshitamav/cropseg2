@@ -1,0 +1,4 @@
+# Tools for checking the code, not needed to run it (requirements.txt is what the runs were made with)
+# To check the type hints:  .venv/bin/python -m mypy      (settings in mypy.ini, strict on every file of the project)
+mypy==2.4.1
+pyflakes==4.1.0

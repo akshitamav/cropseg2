@@ -16,37 +16,44 @@ import json
 import math
 import random
 import sys
+from pathlib import Path
+from typing import Any
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image
 import llm
-from data import INPUTS, NO_DATA, ROOT, Sample, load_samples
-from masks import box_mean, extract_water_mask
+from data import INPUTS, ROOT, Sample, load_samples
+from masks import NO_DATA, Thresholds, box_mean, extract_water_mask
 from prompts import ZERO_SHOT_PROMPT
 
-SEED, PER_DATASET = 2027, (("sen1floods11", 4), ("s1s2_water", 3), ("geoid_flood", 3))
+SEED = 2027
+PER_DATASET: tuple[tuple[str, int], ...] = (("sen1floods11", 4), ("s1s2_water", 3), ("geoid_flood", 3))
 # The draw that picked them (2026-11-13), and its result: draw() must give exactly this list, so the calls are not repeated
-PICTURES = [("sen1floods11", "India_79637_S1Hand"), ("sen1floods11", "USA_66511_S1Hand"), ("sen1floods11", "India_747992_S1Hand"),
+PICTURES: list[tuple[str, str]] = [("sen1floods11", "India_79637_S1Hand"), ("sen1floods11", "USA_66511_S1Hand"), ("sen1floods11", "India_747992_S1Hand"),
             ("sen1floods11", "Ghana_1078550_S1Hand"), ("s1s2_water", "s1s2_82_y4096_x7680"), ("s1s2_water", "s1s2_53_y2560_x9216"),
             ("s1s2_water", "s1s2_57_y9216_x8704"), ("geoid_flood", "geoid_EMSR861-15-35_y512_x512"),
             ("geoid_flood", "geoid_EMSR864-3-13_y512_x0"), ("geoid_flood", "geoid_EMSR861-15-28_y0_x512")]
-OLD_RULE = (25, 10) # the SAR reader before 2026-11-13 (masks.THRESHOLDS), recorded next to the cutoff for comparison
+OLD_RULE: Thresholds = (25, 10) # the SAR reader before 2026-11-13 (masks.THRESHOLDS), recorded next to the cutoff for comparison
 CERTAIN = 15 # bluer by this much is paint for sure (see the revision note above)
 AWAY = 10 # px from any certain paint: unpainted
 PERCENTILE = 99.9
 
 
-def bluer(before, after):
+def bluer(before: Image.Image, after: Image.Image) -> NDArray[np.int_]:
     a, b = (np.asarray(p.convert("RGB")).astype(int) for p in (before, after))
-    hue = lambda x: x[..., 2] - (x[..., 0] + x[..., 1]) // 2
+
+    def hue(x: NDArray[np.int_]) -> NDArray[np.int_]:
+        return x[..., 2] - (x[..., 0] + x[..., 1]) // 2
     return hue(b) - hue(a)
 
 
 # The test split, >= 95% valid, minus the 60 test images, in name order; random.Random(SEED).sample per dataset, in PER_DATASET order
-def draw():
+def draw() -> list[tuple[str, str]]:
     sys.path.insert(0, str(ROOT / "data_selection"))
     from select_images import MIN_VALID, test_images
     test = {s.image_id for s in load_samples()}
-    rng, picks = random.Random(SEED), []
+    rng = random.Random(SEED)
+    picks: list[tuple[str, str]] = []
     for dataset, k in PER_DATASET:
         in_split = test_images(dataset)
         pool = [f.name for f in sorted((INPUTS / dataset).iterdir()) if f.name in in_split and f.name not in test
@@ -55,7 +62,7 @@ def draw():
     return picks
 
 
-def make_calls(folder):
+def make_calls(folder: Path) -> None:
     for dataset, image_id in PICTURES:
         out = folder / f"{dataset}__{image_id}"
         if (out / "output.png").exists():
@@ -75,8 +82,9 @@ def make_calls(folder):
         print(f"  {dataset}/{image_id}: {llm.last_reply}")
 
 
-def measure(folder):
-    unpainted, rows = [], []
+def measure(folder: Path) -> None:
+    unpainted: list[NDArray[np.int_]] = []
+    rows: list[dict[str, Any]] = []
     for dataset, image_id in PICTURES:
         out = folder / f"{dataset}__{image_id}"
         if not (out / "output.png").exists():
@@ -105,7 +113,7 @@ def measure(folder):
     print(f"noise ({PERCENTILE}th percentile of 'bluer' on unpainted pixels): {noise:.1f}  =>  cutoff {cutoff}  ({result['replies']} replies)")
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Measure the colour noise of the model's replies on 10 non-test pictures")
     parser.add_argument("--provider", default="gemini", choices=llm.PROVIDERS)
     parser.add_argument("--measure-only", action="store_true", help="no calls, measure the saved replies again")

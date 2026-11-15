@@ -10,8 +10,11 @@ import re
 import shutil
 import tempfile
 from argparse import Namespace
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image
 import analyze
 import data
@@ -20,13 +23,15 @@ import run
 import masks
 from masks import extract_water_mask, overlay
 import methods
-from methods import GENERATOR_PROMPT, METHODS, LOOP_METHODS, optical_prompt, parse_critique, self_refine
+import prompts
+from methods import METHODS, LOOP_METHODS, optical_prompt, parse_critique, self_refine
+from prompts import GENERATOR_PROMPT, ZERO_SHOT_PROMPT
 
 N = 3 # cycles and calls in the end-to-end runs
 passed = 0
 
 
-def check(name, ok, detail=""):
+def check(name: str, ok: object, detail: object = "") -> None:
     global passed
     if not ok:
         raise SystemExit(f"FAIL  {name}  {detail}" + (f"\n(the runs are in {temp})" if "temp" in globals() else ""))
@@ -34,16 +39,23 @@ def check(name, ok, detail=""):
     print(f"ok    {name}")
 
 
-def quiet(call, *args):
+def quiet[T](call: Callable[..., T], *args: Any) -> tuple[T, str]:
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         result = call(*args)
     return result, out.getvalue()
 
 
-def box(text):
+def printed(call: Callable[..., object], *args: Any) -> str: # the printed text only
+    return quiet(call, *args)[1]
+
+
+def box(text: str) -> tuple[int, int, int, int] | str:
     parsed, why = parse_critique(text, 512, 512)
-    return parsed[1] if parsed else why
+    if parsed:
+        return parsed[1]
+    assert why is not None
+    return why
 
 
 # ---------------------------------------------------------------- the box parser
@@ -71,7 +83,7 @@ for answer in ['{"polygons": [[["a","b"],["c","d"],["e","f"]]]}', '{"polygons": 
                '{"polygons": [[[1e30, 1], [40, 1], [40, 40]]]}', '{"polygons": [[[NaN, 1], [40, 1], [40, 40]]]}', '{"polygons": [[[Infinity, 1], [40, 1], [40, 40]]]}',
                '{"polygons": [[[true, 1], [40, 1], [40, 40]]]}', '{"polygons": [[[1, 1], [40, 1], [40, 40]]], "holes": {}}',
                '{"polygons": [[[0.1, 0.1], [0.9, 0.1], [0.9, 0.9]]]}']:
-    llm.ask_as_is = lambda prompt, images, a=answer: a
+    llm.ask_as_is = lambda prompt, images, a=answer: a  # type: ignore[misc] # swapped on purpose for this check
     try:
         llm.paint_with_outlines("x", [Image.new("RGB", (64, 64))])
         outcome = "accepted"
@@ -131,7 +143,7 @@ check(f"mask: magenta overlay read back on every pixel of the {len(optical)} opt
 
 # Paint the way Gemini does on the gray SAR pictures, sent back as a JPEG: a blend of the gray and a fixed blue, fitted to its replies
 # on the 10 calibration pictures (not test pictures, 2026-11-13). The reader must find it, and find nothing where nothing was painted
-def gemini_paint(picture, region, alpha, blue):
+def gemini_paint(picture: Image.Image, region: NDArray[np.bool_], alpha: float, blue: tuple[int, int, int]) -> Image.Image:
     a = np.asarray(picture.convert("RGB")).astype(float)
     a[region] = (1 - alpha) * a[region] + alpha * np.array(blue)
     buffer = io.BytesIO()
@@ -158,7 +170,7 @@ sent = llm.prompt_of(GENERATOR_PROMPT, {"critique": critique})
 check("optical: the critic's words are sent as written", critique in sent)
 painting = [p for m in METHODS for p in methods.PROMPTS[m] if "overlay" in p and "Return the image" in p and m != "oracle_generator"]
 check("prompts: zero-shot has the same water hint and size request as the other painting prompts",
-      all(re.search(r"water (appears|looks) dark and smooth", p, re.I) for p in painting) and methods.ZERO_SHOT_PROMPT in painting)
+      all(re.search(r"water (appears|looks) dark and smooth", p, re.I) for p in painting) and ZERO_SHOT_PROMPT in painting)
 check("optical: no prompt keeps the SAR rule 'dark areas missed, bright areas marked'",
       not any("bright areas" in optical_prompt(d)(p) for d in data.DATASETS for m in METHODS for p in methods.PROMPTS[m]))
 check("optical: the template's SAR words and blue are swapped", "SAR" not in sent.replace(critique, "") and "magenta overlay" in sent)
@@ -182,7 +194,7 @@ check("run: a failed call is a step that changes nothing", "call failed" in note
 check("run: a refused box is a step that changes nothing", "refused" in notes)
 check("run: a model picture of another size or shape is resized, not refused, and the output says so",
       "another shape" not in notes and re.search(r"the model's picture is \d+x\d+, resized to", logs))
-_, log = quiet(run.run_all, "self_refine", samples, "VH", N)
+log = printed(run.run_all, "self_refine", samples, "VH", N)
 check("run: finished runs are skipped", log.count("done, skipped") == len(samples))
 logged = sum(data.failed_calls(data.run_dir(m, b, s)) for m in data.CALL_METHODS for b in data.BANDS for s in samples)
 made = len(data.CALL_METHODS) * len(data.BANDS) * len(samples) * N
@@ -195,9 +207,9 @@ check("run: each painted step records the reply's format and size", replies and 
 starts = {r.get("reply") for f in runs for r in data.read_rows(f) if r["step"] == "0"}
 check("run: a loop's start records the reply of the zero-shot call it copies", all(re.fullmatch(r"fake RGB \d+x\d+", x or "") for x in starts), f"{starts}")
 starts = {r.get("model_version") for f in runs for r in data.read_rows(f) if r["step"] == "0"}
-painted = {r.get("model_version") for f in runs for r in data.read_rows(f) if r["step"] != "0" and "nothing changed" not in r["note"]}
-check("run: a step records the version of its own call; a loop's start records the zero-shot call it copies", starts == {"fake"} and painted == {"fake"},
-      f"starts {starts}, painted steps {painted}")
+painted_versions = {r.get("model_version") for f in runs for r in data.read_rows(f) if r["step"] != "0" and "nothing changed" not in r["note"]}
+check("run: a step records the version of its own call; a loop's start records the zero-shot call it copies", starts == {"fake"} and painted_versions == {"fake"},
+      f"starts {starts}, painted steps {painted_versions}")
 
 # ---------------------------------------------------------------- run.json from before n was kept, and other lengths
 folder = data.run_dir("self_refine", "VH", samples[0])
@@ -218,14 +230,14 @@ check("analyze: a stopped run is left out and named", samples[0] not in results[
 check("run: a stopped run is made again", not data.status("self_refine", "VH", samples[0], N)[0])
 
 # ---------------------------------------------------------------- summary compares on the same images, paired skips ceilings
-_, log = quiet(analyze.summary, Namespace(model="fake", band="VH"))
+log = printed(analyze.summary, Namespace(model="fake", band="VH"))
 with open(analyze.RESULTS / "summary.csv", newline="") as f:
     table = list(csv.DictReader(f))
 first = [r for r in table if r["dataset"] == samples[0].dataset]
 check("summary: every method on the same images", len({r["images"] for r in first}) == 1 and "compared on the" in log)
 never_run = [x.image_id for x in data.load_samples(samples[0].dataset) if x not in samples] # images no method has
 check("summary: the images left out are named, also those no method has", samples[0].image_id in log and all(i in log for i in never_run))
-_, log = quiet(analyze.paired, Namespace(model="fake", band="VH"))
+log = printed(analyze.paired, Namespace(model="fake", band="VH"))
 part = log.split("generator_vs_oracle_critic_with_crop_and_paste (")[1]
 check("paired: no interval or test for a result picked with the truth", "95%" not in part and "no test" in part)
 check("paired: failed model calls are shown next to each loop method", log.count("failed model calls:") >= 2)
@@ -303,15 +315,17 @@ check("analyze: a zero-shot run with fewer calls than its n is left out and name
 
 # ---------------------------------------------------------------- a bug in our code fails the image, and is not logged as a model failure
 real_paint = llm.paint
-llm.paint = lambda *args, **kwargs: 1 / 0
+llm.paint = lambda *args, **kwargs: 1 / 0  # type: ignore[assignment] # swapped on purpose for this check
 failed, log = quiet(run.run_all, "self_refine", samples[:1], "VH", N + 1, True) # another n, so --redo makes it again
 llm.paint = real_paint
 check("run: a bug in a loop step fails the image loudly", failed == [samples[0].image_id] and "ZeroDivisionError" in log)
 
 # ---------------------------------------------------------------- the model's pictures are used as they came back
-sent = [] # the attempt self_refine is shown on each call
-def recording(template, images, size, **fill):
-    sent.append(np.asarray(images[1]))
+shown: list[NDArray[np.uint8]] = [] # the attempt self_refine is shown on each call
+
+
+def recording(template: str, images: list[Image.Image], size: tuple[int, int], **fill: str) -> Image.Image:
+    shown.append(np.asarray(images[1]))
     return real_paint(template, images, size, **fill)
 llm.paint = recording
 quiet(run.run_all, "self_refine", samples[:1], "VH", N + 2, True)
@@ -319,26 +333,26 @@ llm.paint = real_paint
 folder = data.run_dir("self_refine", "VH", samples[0])
 saved = [np.asarray(Image.open(f)) for f in folder.glob("step_*_output.png")]
 check("self_refine: is shown its own last picture as it came back, not a redrawing of its mask",
-      sent and all(any(np.array_equal(x, y) for y in saved) for x in sent), f"{len(sent)} calls")
+      shown and all(any(np.array_equal(x, y) for y in saved) for x in shown), f"{len(shown)} calls")
 img = samples[0].image("VH")
-before = overlay(img, np.asarray(img.convert("L")) < 60, "blue")
+attempt = overlay(img, np.asarray(img.convert("L")) < 60, "blue")
 llm.paint = lambda template, images, size, **fill: Image.new("RGB", size, (1, 2, 3)) # a tile no rule would keep
 pasted = []
 for action in ("ADD", "REMOVE"):
-    after, note = methods.apply_fix(Namespace(input=img, save=lambda *args: None), 1, before, f"Action: {action}\nBoundingBox: x1=100, y1=120, x2=150, y2=160")
+    after, note = methods.apply_fix(Namespace(input=img, save=lambda *args: None), 1, attempt, f"Action: {action}\nBoundingBox: x1=100, y1=120, x2=150, y2=160")  # type: ignore[arg-type] # a stand-in with the two attributes apply_fix uses
     pasted.append(np.asarray(after))
 llm.paint = real_paint
 x0, y0, x1, y1 = methods.crop_box((100, 120, 150, 160), *img.size)
 outside = np.ones(img.size[::-1], bool)
 outside[y0:y1, x0:x1] = False
 check("crop and paste: the model's tile is pasted as it came back (ADD or REMOVE alike), the rest of the picture is untouched",
-      all((a[y0:y1, x0:x1] == (1, 2, 3)).all() and np.array_equal(a[outside], np.asarray(before)[outside]) for a in pasted))
+      all((a[y0:y1, x0:x1] == (1, 2, 3)).all() and np.array_equal(a[outside], np.asarray(attempt)[outside]) for a in pasted))
 folder = data.run_dir("zero_shot", "VH", samples[2])
-before = data.failed_calls(folder)
-real_picture, llm.fake_picture = llm.fake_picture, lambda images, size: 1 / 0
+failed_before = data.failed_calls(folder)
+real_picture, llm.fake_picture = llm.fake_picture, lambda images, size: 1 / 0  # type: ignore[assignment,return-value] # swapped on purpose for this check
 failed, log = quiet(run.run_all, "zero_shot", samples[2:3], "VH", N + 1)
 llm.fake_picture = real_picture
-check("run: a bug during a zero-shot call is not logged in failures.csv", failed and data.failed_calls(folder) == before)
+check("run: a bug during a zero-shot call is not logged in failures.csv", failed and data.failed_calls(folder) == failed_before)
 
 # ---------------------------------------------------------------- run order and voting need a finished zero-shot
 other = next(x for x in data.load_samples() if x not in samples)
@@ -364,9 +378,9 @@ check("provenance: changed crop settings make a crop-and-paste run stale", "sett
 zero = data.run_dir("zero_shot", "VH", samples[0])
 check("provenance: changed crop settings do not make a zero-shot run stale", data.check(zero, samples[0], "VH", "zero_shot") is None)
 methods.CROP_MARGIN -= 1
-real_note, llm.OUTLINE_NOTE = llm.OUTLINE_NOTE, llm.OUTLINE_NOTE + " Changed."
+real_note, prompts.OUTLINE_NOTE = prompts.OUTLINE_NOTE, prompts.OUTLINE_NOTE + " Changed."
 check("provenance: a changed Claude outline note does not make other models' runs stale", data.check(zero, samples[0], "VH", "zero_shot") is None)
-llm.OUTLINE_NOTE = real_note
+prompts.OUTLINE_NOTE = real_note
 check("provenance: a non-default Claude model is checked like the default one (outline note recorded and compared)",
       "outline_note" in data.made_with("zero_shot", "VH", samples[0], "claude-sonnet-5-5")["settings"]
       and "outline_note" not in data.made_with("zero_shot", "VH", samples[0], "gemini-3.1-flash-image")["settings"])
@@ -381,7 +395,7 @@ with open(folder / "scores.csv", "w", newline="") as f:
     writer = csv.DictWriter(f, fieldnames=rows[0].keys())
     writer.writeheader()
     writer.writerows(rows)
-_, log = quiet(analyze.gallery, Namespace(model="fake", band="VH"))
+log = printed(analyze.gallery, Namespace(model="fake", band="VH"))
 check("gallery: a blank cell does not crash it", "written to" in log)
 check("gallery: builds both bands, and rebuilding one keeps the other",
       (analyze.GALLERY / "VH" / "scores.csv").exists() and (analyze.GALLERY / data.OPTICAL / "scores.csv").exists())
@@ -410,10 +424,10 @@ check(f"run: all {llm.MAX_FAILS_IN_A_ROW} failed calls of a given-up zero-shot i
 
 # ---------------------------------------------------------------- an import error during a call is ours, not the model's
 class Broken:
-    def invoke(self, messages):
+    def invoke(self, messages: object) -> None:
         raise ImportError("no module named something")
 real_chat, real_provider = llm.chat_model, llm.provider
-llm.chat_model, llm.provider = (lambda *args: Broken()), "gemini"
+llm.chat_model, llm.provider = (lambda *args: Broken()), "gemini"  # type: ignore[assignment] # swapped on purpose for this check
 try:
     llm.send("x", [], draws=False)
     outcome = "no error"
@@ -427,9 +441,9 @@ import httpx
 for error, wanted in ((TypeError("bad message format"), "TypeError"), (AttributeError("no such field"), "AttributeError"),
                       (httpx.ConnectError("connection refused"), "CallFailed")):
     class Raising:
-        def invoke(self, messages, error=error):
+        def invoke(self, messages: object, error: Exception = error) -> None:
             raise error
-    llm.chat_model, llm.provider = (lambda *args: Raising()), "gemini"
+    llm.chat_model, llm.provider = (lambda *args: Raising()), "gemini"  # type: ignore[assignment] # swapped on purpose for this check
     try:
         llm.send("x", [], draws=False)
         outcome = "no error"
@@ -443,9 +457,10 @@ llm.chat_model, llm.provider = real_chat, real_provider
 
 # ---------------------------------------------------------------- a cut-off picture is a failed call; the reply's format is recorded
 class Reply: # what a provider sends back, with the picture as LangChain's standard image block
-    def __init__(self, raw):
-        self.content, self.additional_kwargs = [{"type": "image", "base64": base64.b64encode(raw).decode()}], {}
-def reply_of(picture, fmt):
+    def __init__(self, raw: bytes) -> None:
+        self.content = [{"type": "image", "base64": base64.b64encode(raw).decode()}]
+        self.additional_kwargs: dict[str, Any] = {}
+def reply_of(picture: Image.Image, fmt: str) -> bytes:
     buffer = io.BytesIO()
     picture.save(buffer, format=fmt)
     return buffer.getvalue()
@@ -454,27 +469,27 @@ real_send, real_provider = llm.send, llm.provider
 llm.provider = "gemini"
 for fmt in ("PNG", "JPEG"):
     raw = reply_of(picture, fmt)
-    llm.send = lambda *args, **kwargs: Reply(raw[:len(raw) // 2])
+    llm.send = lambda *args, **kwargs: Reply(raw[:len(raw) // 2])  # type: ignore[assignment] # swapped on purpose for this check
     try:
         llm.draw("x", [picture], picture.size)
         outcome = "no error"
     except llm.CallFailed:
         outcome = "CallFailed"
     check(f"llm: a cut-off {fmt} picture is a failed call, not a crash", outcome == "CallFailed", outcome)
-    llm.send = lambda *args, **kwargs: Reply(raw)
+    llm.send = lambda *args, **kwargs: Reply(raw)  # type: ignore[assignment] # swapped on purpose for this check
     llm.draw("x", [picture], picture.size)
     check(f"llm: a {fmt} reply is recorded as such", llm.last_reply == f"{fmt} RGB {picture.width}x{picture.height}", llm.last_reply)
-llm.send = lambda *args, **kwargs: Reply(reply_of(picture.resize((2 * picture.width, 2 * picture.height)), "PNG"))
+llm.send = lambda *args, **kwargs: Reply(reply_of(picture.resize((2 * picture.width, 2 * picture.height)), "PNG"))  # type: ignore[assignment] # swapped on purpose for this check
 got, log = quiet(llm.draw, "x", [picture], picture.size)
 check("llm: a reply of another size is resized to the input's, and the output says so",
       got.size == picture.size and f"resized to {picture.width}x{picture.height}" in log, log)
-llm.send = lambda *args, **kwargs: Reply(reply_of(picture, "PNG"))
+llm.send = lambda *args, **kwargs: Reply(reply_of(picture, "PNG"))  # type: ignore[assignment] # swapped on purpose for this check
 got, log = quiet(llm.draw, "x", [picture], picture.size)
 check("llm: a reply of the input's size is used exactly as sent, and nothing is printed", np.array_equal(np.asarray(got), np.asarray(picture)) and not log, log)
 llm.send, llm.provider, llm.last_reply = real_send, real_provider, ""
 
 # ---------------------------------------------------------------- the other analysis commands run
-_, log = quiet(analyze.thresholds, Namespace(model="fake", band=None))
+log = printed(analyze.thresholds, Namespace(model="fake", band=None))
 check("analyze: thresholds runs and writes its table", (analyze.RESULTS / "threshold_sensitivity.csv").exists())
 check("analyze: the sweep re-scores the saved pictures at the default thresholds and finds every saved score",
       all(masks.THRESHOLDS[c] in analyze.settings(c) for c in masks.THRESHOLDS) and re.search(r"check: 0 of [1-9]\d* saved scores differ", log), log[-200:])
@@ -485,11 +500,11 @@ check("analyze: the fake model's runs are left out unless asked for",
       all(m != "fake" for m, _ in listed) and ("fake", "VH") in analyze.models_and_bands(Namespace(model="fake", band=None)))
 (data.RUNS / "some-model").rmdir()
 quiet(analyze.baseline, Namespace(model=None, band=None))
-with open(analyze.RESULTS / "baseline.csv", newline="") as f:
-    fresh = list(csv.reader(f))
-with open(data.ROOT / "results" / "baseline.csv", newline="") as f:
-    saved = list(csv.reader(f))
-check("analyze: baseline reproduces results/baseline.csv exactly", fresh == saved)
+with open(analyze.RESULTS / "baseline.csv", newline="") as baseline_file:
+    fresh_baseline = list(csv.reader(baseline_file))
+with open(data.ROOT / "results" / "baseline.csv", newline="") as baseline_file:
+    saved_baseline = list(csv.reader(baseline_file))
+check("analyze: baseline reproduces results/baseline.csv exactly", fresh_baseline == saved_baseline)
 
 # ---------------------------------------------------------------- an outage stops the run instead of filling it with no-op steps
 real_picture, llm.fake_picture = llm.fake_picture, lambda images, size: (_ for _ in ()).throw(llm.CallFailed("down"))

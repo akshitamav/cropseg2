@@ -1,14 +1,22 @@
 # Everything about masks: from the model's picture to a mask, drawing masks, scoring them
+from collections.abc import Sequence
+from typing import Any
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image, ImageDraw
+
+Mask = NDArray[np.bool_] # True = water, one value per pixel
+Labels = NDArray[np.uint8] # a ground truth: WATER, NO_DATA or 0 (land) per pixel
+Thresholds = tuple[int, int | None] # (bluer_by, blue_by)
+Shape = Sequence[Sequence[float]] # one polygon: a list of [x, y]
 
 WATER, NO_DATA = 255, 128 # gray levels in ground_truth.png, anything else is land, NO_DATA is not scored
 
 # The colour the model is asked to paint the water in, per band: (channels that go up, the other channels, our RGB of it)
 #   SAR is gray, so blue stands out. On the optical pictures water is often blue already (false colour, true colour),
 #   so blue cannot be told apart from the picture there: they use magenta, which no water or land has
-COLORS = {"blue": ((2,), (0, 1), (0, 80, 255)), "magenta": ((0, 2), (1,), (255, 0, 255))}
-PAINT_COLOR = {"VH": "blue", "optical_rgb": "magenta"}
+COLORS: dict[str, tuple[tuple[int, ...], tuple[int, ...], tuple[int, int, int]]] = {"blue": ((2,), (0, 1), (0, 80, 255)), "magenta": ((0, 2), (1,), (255, 0, 255))}
+PAINT_COLOR: dict[str, str] = {"VH": "blue", "optical_rgb": "magenta"}
 
 
 # Water = the pixels that moved towards the paint colour (hue = mean of its channels minus the mean of the others,
@@ -21,17 +29,17 @@ PAINT_COLOR = {"VH": "blue", "optical_rgb": "magenta"}
 #   bluer_by = 10 from calibrate_reader.py: JPEG colour noise on 10 replies outside the test set is 5 (99.9th percentile)
 # Magenta (optical): set by hand on blue before any run, not yet calibrated
 # analyze.py thresholds shows how much the scores move with them; both are kept in every run.json, so a change makes old runs stale
-THRESHOLDS = {"blue": (10, None), "magenta": (25, 10)} # (bluer_by, blue_by)
+THRESHOLDS: dict[str, Thresholds] = {"blue": (10, None), "magenta": (25, 10)} # (bluer_by, blue_by)
 
 
-def extract_water_mask(original, painted, color="blue", thresholds=None):
+def extract_water_mask(original: Image.Image, painted: Image.Image, color: str = "blue", thresholds: Thresholds | None = None) -> Mask:
     bluer_by, blue_by = thresholds or THRESHOLDS[color]
     assert painted.size == original.size, f"picture {painted.size} and input {original.size} differ: llm.paint resizes, and says so"
     before = np.asarray(original.convert("RGB"), dtype=np.int16) # int16 so differences can be negative
     after = np.asarray(painted.convert("RGB"), dtype=np.int16)
     up, other, _ = COLORS[color]
 
-    def hue(a):
+    def hue(a: NDArray[np.int16]) -> NDArray[np.int16]:
         return a[:, :, list(up)].sum(axis=2) // len(up) - a[:, :, list(other)].sum(axis=2) // len(other)
 
     toward = hue(after) - hue(before) >= bluer_by
@@ -43,13 +51,13 @@ def extract_water_mask(original, painted, color="blue", thresholds=None):
 
 
 # Mean of every k x k square of the picture, smooths the speckle (analyze.py baseline and select_images.py use it)
-def box_mean(a, k):
+def box_mean(a: NDArray[np.float64], k: int) -> NDArray[np.float64]:
     padded = np.pad(a, k // 2, mode="edge")
     return np.mean([padded[i:i + a.shape[0], j:j + a.shape[1]] for i in range(k) for j in range(k)], axis=0)
 
 # Paints a mask onto an image in the colour we ask the models for: 40% original, 60% colour, and the colour's own channels at
 # least 10 above the original (or at 255), so that extract_water_mask reads every painted pixel back, near-white ones too
-def overlay(image, mask, color="blue"):
+def overlay(image: Image.Image, mask: Mask, color: str = "blue") -> Image.Image:
     up, _, rgb = COLORS[color]
     pixels = np.asarray(image.convert("RGB")).astype(float)
     painted = 0.4 * pixels[mask] + 0.6 * np.array(rgb)
@@ -59,7 +67,7 @@ def overlay(image, mask, color="blue"):
     return Image.fromarray(np.round(pixels).astype(np.uint8))
 
 # Fills the polygons (lists of [x, y]) and cuts the holes out again, returns a True/False mask of this size
-def polygons_to_mask(polygons, holes, size):
+def polygons_to_mask(polygons: Sequence[Shape], holes: Sequence[Shape], size: tuple[int, int]) -> Mask:
     canvas = Image.new("L", size, 0)
     draw = ImageDraw.Draw(canvas)
     for color, shapes in ((255, polygons), (0, holes)): # polygons first, then holes on top
@@ -69,11 +77,11 @@ def polygons_to_mask(polygons, holes, size):
     return np.asarray(canvas) > 127
 
 # A mask as a black and white picture (white = water)
-def mask_image(mask):
+def mask_image(mask: Mask) -> Image.Image:
     return Image.fromarray(np.where(mask, 255, 0).astype(np.uint8))
 
 # The ground truth as a picture for the oracle critic (white = water, black = land, gray = no data)
-def ground_truth_picture(gt):
+def ground_truth_picture(gt: Labels) -> Image.Image:
     rgb = np.zeros((*gt.shape, 3), dtype=np.uint8)
     rgb[gt == WATER] = 255
     rgb[gt == NO_DATA] = 128
@@ -83,7 +91,7 @@ def ground_truth_picture(gt):
 #   iou = water in both / water in either, precision = share of the guess that is water, recall = share of the water found
 #   iou_land, mean_iou = the same for land and the mean of both, accuracy = share of right pixels
 #   area_ratio = painted water / labeled water (NaN if the label has no water), false_alarm = share of the land painted, painted_share = share of the image painted
-def score(gt, mask):
+def score(gt: Labels, mask: Mask) -> dict[str, Any]:
     assert gt.shape == mask.shape, f"mask {mask.shape} and ground truth {gt.shape} are not the same size"
     valid = gt != NO_DATA
     truth = (gt == WATER) & valid
