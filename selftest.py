@@ -12,13 +12,13 @@ import tempfile
 from argparse import Namespace
 from pathlib import Path
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image
 import analyze
 import data
 import llm
 import run
 import masks
-from masks import extract_water_mask, misalignment, overlay
+from masks import extract_water_mask, overlay
 import methods
 from methods import GENERATOR_PROMPT, METHODS, LOOP_METHODS, optical_prompt, parse_critique, self_refine
 
@@ -73,7 +73,7 @@ for answer in ['{"polygons": [[["a","b"],["c","d"],["e","f"]]]}', '{"polygons": 
                '{"polygons": [[[0.1, 0.1], [0.9, 0.1], [0.9, 0.9]]]}']:
     llm.ask_as_is = lambda prompt, images, a=answer: a
     try:
-        llm.paint_with_outlines("x", [Image.new("RGB", (64, 64))], (64, 64))
+        llm.paint_with_outlines("x", [Image.new("RGB", (64, 64))])
         outcome = "accepted"
     except llm.CallFailed:
         outcome = "CallFailed"
@@ -81,7 +81,7 @@ for answer in ['{"polygons": [[["a","b"],["c","d"],["e","f"]]]}', '{"polygons": 
         outcome = f"crash {type(e).__name__}"
     check(f"outlines: {answer[:40]!r} is a failed call", outcome == "CallFailed", outcome)
 llm.ask_as_is = lambda prompt, images: '{"polygons": [[["1", "1"], [40, 1], [40, 40], [1, 40]]], "holes": null}' # numbers as strings are read
-painted = llm.paint_with_outlines("x", [Image.new("RGB", (64, 64))], (64, 64))
+painted = llm.paint_with_outlines("x", [Image.new("RGB", (64, 64))])
 check("outlines: a good answer is drawn", extract_water_mask(Image.new("RGB", (64, 64)), painted).sum() > 1000)
 llm.ask_as_is = real_ask
 check("box: Gemini's box_2d (0..1000) is refused", "refused" in box('Action: ADD\nBoundingBox: {"box_2d": [120, 300, 240, 480]}'))
@@ -118,6 +118,12 @@ for color in ("blue", "magenta"):
     read = extract_water_mask(ramp, overlay(ramp, np.ones(gray.shape, bool), color), color=color)
     check(f"mask: our {color} overlay is read back at every gray level", read.all(), f"{(~read[0]).sum()} levels missed")
     check(f"mask: an unpainted picture has no {color} water", not extract_water_mask(ramp, ramp, color=color).any())
+try:
+    extract_water_mask(ramp, ramp.resize((512, 8)))
+    outcome = "read"
+except AssertionError:
+    outcome = "refused"
+check("mask: a picture of another size than the input is refused, not resized quietly (llm.paint resizes, and says so)", outcome == "refused", outcome)
 
 optical = [s.image(data.OPTICAL) for s in data.load_samples()]
 missed = [int((~extract_water_mask(o, overlay(o, np.ones(o.size[::-1], bool), "magenta"), color="magenta")).sum()) for o in optical]
@@ -145,57 +151,6 @@ for name, alpha, blue in (("blue, 211 -> (114, 153, 210)", 0.5, (17, 95, 209)), 
     check(f"mask: Gemini-style paint ({name}), JPEG: at least 95% found, at most 0.1% read where nothing was painted",
           min(found) >= 0.95 and max(false) <= 0.001, f"found {min(found):.3f}, false {max(false):.4f}")
 
-# The registration check of the paper: painted pictures moved by known amounts, both bands, all 60 images (600 trials)
-rng, trials, false_shift, errors = np.random.default_rng(0), 0, 0, []
-for sample in data.load_samples():
-    for band, color in (("VH", "blue"), (data.OPTICAL, "magenta")):
-        img = sample.image(band)
-        gray = np.asarray(img.convert("L"))
-        painted = np.asarray(overlay(img, gray < np.percentile(gray, rng.uniform(15, 45)), color))
-        for shift in [(0, 0), (3, -4), (-10, 6), (1, 0), (0, 2)]:
-            estimate = misalignment(img, Image.fromarray(np.roll(painted, shift, (0, 1))), color)
-            trials += 1
-            false_shift += shift == (0, 0) and estimate > 0
-            errors.append(abs(estimate - float(np.hypot(*shift))))
-print(f"      registration: {trials} trials, {false_shift} false shifts, largest error {max(errors):.1f} px, {sum(e > 0.5 for e in errors)} off by more than 0.5 px")
-check("registration: no false shift on aligned pictures, error at most 2 px", false_shift == 0 and max(errors) <= 2.0)
-
-# The same with the true water painted (3 SAR tiles are 98-100% water), as is, blurred and JPEG-compressed: either within 2 px,
-# or not measured (NaN) exactly when almost all of the picture is painted
-def jpeg(picture, quality=75):
-    buffer = io.BytesIO()
-    picture.save(buffer, format="JPEG", quality=quality)
-    return Image.open(buffer).convert("RGB")
-wrong, unmeasured, should = [], 0, 0
-for sample in data.load_samples():
-    img = sample.image("VH").convert("RGB")
-    painted = overlay(img, sample.ground_truth("VH") == masks.WATER, "blue")
-    for shift in [(0, 0), (0, 6), (-4, 3), (0, 20), (15, -15)]:
-        moved = np.roll(np.asarray(painted), shift, (0, 1)) # then the strip that came in is black, not wrapped around
-        dy, dx = shift
-        if dy > 0: moved[:dy] = 0
-        if dy < 0: moved[dy:] = 0
-        if dx > 0: moved[:, :dx] = 0
-        if dx < 0: moved[:, dx:] = 0
-        moved = Image.fromarray(moved)
-        for degrade in (lambda p: p, lambda p: p.filter(ImageFilter.GaussianBlur(1)), jpeg):
-            estimate = misalignment(img, degrade(moved), "blue")
-            too_painted = (~extract_water_mask(img, degrade(moved), color="blue")).mean() < masks.MIN_UNPAINTED
-            unmeasured += bool(np.isnan(estimate))
-            should += too_painted
-            if np.isnan(estimate) != too_painted or (not too_painted and abs(estimate - float(np.hypot(*shift))) > 2):
-                wrong.append((sample.image_id, shift, round(float(estimate), 1)))
-check("registration: true water painted, blurred or JPEG: within 2 px, or not measured when almost all is painted",
-      not wrong and unmeasured == should > 0, f"{len(wrong)} wrong {wrong[:3]}, {unmeasured} not measured")
-far = []
-for sample in data.load_samples()[::6]:
-    img = sample.image("VH").convert("RGB")
-    moved = np.roll(np.asarray(overlay(img, sample.ground_truth("VH") == masks.WATER, "blue")), 40, 1)
-    moved[:, :40] = 0
-    far.append(misalignment(img, Image.fromarray(moved), "blue"))
-check(f"registration: a shift beyond the search ({masks.MAX_SHIFT} px) is reported as {masks.MAX_SHIFT}, i.e. that much or more",
-      all(np.isnan(f) or f == masks.MAX_SHIFT for f in far), f"{far}")
-
 # ---------------------------------------------------------------- optical prompts
 llm.rewrite = optical_prompt("sen1floods11")
 critique = "The radar shadow is fine, but the dark blue lake at top-left was missed."
@@ -214,16 +169,19 @@ temp = Path(tempfile.mkdtemp(prefix="selftest_"))
 data.RUNS, analyze.RESULTS, analyze.GALLERY = temp / "runs", temp / "results", temp / "gallery"
 llm.use("fake")
 samples = data.load_samples(limit=2) # 2 per dataset, so a method missing one image shows in the summary
+logs = ""
 for band in data.BANDS:
     for method in METHODS:
         failed, log = quiet(run.run_all, method, samples, band, N) # one go: a failed call is retried, not a reason to run again
+        logs += log
         check(f"run: {method} {band} finishes every image in one go", not failed, log[-400:])
 runs = [data.run_dir(m, b, s) for m in LOOP_METHODS for b in data.BANDS for s in samples]
 notes = " ".join(r["note"] for folder in runs for r in data.read_rows(folder))
 check("run: every loop run has step 0 plus n cycles", all(len(data.read_rows(f)) == N + 1 for f in runs))
 check("run: a failed call is a step that changes nothing", "call failed" in notes)
 check("run: a refused box is a step that changes nothing", "refused" in notes)
-check("run: a re-framed picture is refused", "another shape" in notes)
+check("run: a model picture of another size or shape is resized, not refused, and the output says so",
+      "another shape" not in notes and re.search(r"the model's picture is \d+x\d+, resized to", logs))
 _, log = quiet(run.run_all, "self_refine", samples, "VH", N)
 check("run: finished runs are skipped", log.count("done, skipped") == len(samples))
 logged = sum(data.failed_calls(data.run_dir(m, b, s)) for m in data.CALL_METHODS for b in data.BANDS for s in samples)
@@ -344,11 +302,37 @@ check("analyze: a zero-shot run with fewer calls than its n is left out and name
       samples[1] not in results["zero_shot"] and f"has 2 of its {N} calls" in log)
 
 # ---------------------------------------------------------------- a bug in our code fails the image, and is not logged as a model failure
-real_overlay = methods.mask_overlay
-methods.mask_overlay = lambda *args: 1 / 0
+real_paint = llm.paint
+llm.paint = lambda *args, **kwargs: 1 / 0
 failed, log = quiet(run.run_all, "self_refine", samples[:1], "VH", N + 1, True) # another n, so --redo makes it again
-methods.mask_overlay = real_overlay
+llm.paint = real_paint
 check("run: a bug in a loop step fails the image loudly", failed == [samples[0].image_id] and "ZeroDivisionError" in log)
+
+# ---------------------------------------------------------------- the model's pictures are used as they came back
+sent = [] # the attempt self_refine is shown on each call
+def recording(template, images, size, **fill):
+    sent.append(np.asarray(images[1]))
+    return real_paint(template, images, size, **fill)
+llm.paint = recording
+quiet(run.run_all, "self_refine", samples[:1], "VH", N + 2, True)
+llm.paint = real_paint
+folder = data.run_dir("self_refine", "VH", samples[0])
+saved = [np.asarray(Image.open(f)) for f in folder.glob("step_*_output.png")]
+check("self_refine: is shown its own last picture as it came back, not a redrawing of its mask",
+      sent and all(any(np.array_equal(x, y) for y in saved) for x in sent), f"{len(sent)} calls")
+img = samples[0].image("VH")
+before = overlay(img, np.asarray(img.convert("L")) < 60, "blue")
+llm.paint = lambda template, images, size, **fill: Image.new("RGB", size, (1, 2, 3)) # a tile no rule would keep
+pasted = []
+for action in ("ADD", "REMOVE"):
+    after, note = methods.apply_fix(Namespace(input=img, save=lambda *args: None), 1, before, f"Action: {action}\nBoundingBox: x1=100, y1=120, x2=150, y2=160")
+    pasted.append(np.asarray(after))
+llm.paint = real_paint
+x0, y0, x1, y1 = methods.crop_box((100, 120, 150, 160), *img.size)
+outside = np.ones(img.size[::-1], bool)
+outside[y0:y1, x0:x1] = False
+check("crop and paste: the model's tile is pasted as it came back (ADD or REMOVE alike), the rest of the picture is untouched",
+      all((a[y0:y1, x0:x1] == (1, 2, 3)).all() and np.array_equal(a[outside], np.asarray(before)[outside]) for a in pasted))
 folder = data.run_dir("zero_shot", "VH", samples[2])
 before = data.failed_calls(folder)
 real_picture, llm.fake_picture = llm.fake_picture, lambda images, size: 1 / 0
@@ -480,6 +464,13 @@ for fmt in ("PNG", "JPEG"):
     llm.send = lambda *args, **kwargs: Reply(raw)
     llm.draw("x", [picture], picture.size)
     check(f"llm: a {fmt} reply is recorded as such", llm.last_reply == f"{fmt} RGB {picture.width}x{picture.height}", llm.last_reply)
+llm.send = lambda *args, **kwargs: Reply(reply_of(picture.resize((2 * picture.width, 2 * picture.height)), "PNG"))
+got, log = quiet(llm.draw, "x", [picture], picture.size)
+check("llm: a reply of another size is resized to the input's, and the output says so",
+      got.size == picture.size and f"resized to {picture.width}x{picture.height}" in log, log)
+llm.send = lambda *args, **kwargs: Reply(reply_of(picture, "PNG"))
+got, log = quiet(llm.draw, "x", [picture], picture.size)
+check("llm: a reply of the input's size is used exactly as sent, and nothing is printed", np.array_equal(np.asarray(got), np.asarray(picture)) and not log, log)
 llm.send, llm.provider, llm.last_reply = real_send, real_provider, ""
 
 # ---------------------------------------------------------------- the other analysis commands run

@@ -3,7 +3,8 @@
 #       run.json                      what the run was made from: fingerprints of the input, label, prompts and start, the model,
 #                                     the mask thresholds, n (see made_with, check)
 #       input.png, ground_truth.png   what the model was shown, and the label it is scored on
-#       step_N_output.png             the model's picture (water painted in the band's colour, masks.PAINT_COLOR)
+#       step_N_output.png             the model's picture (water painted in the band's colour, masks.PAINT_COLOR), at the input's
+#                                     size (llm.paint resizes a reply of another size, and says so). Crop and paste: the stitched picture
 #       step_N_mask.png               the mask taken from it (white = water), this is what gets scored
 #       step_N_critique.txt           what the critic wrote, for the critic methods
 #       scores.csv                    one row per step (step 0 = the zero-shot start of the loop methods), with the model version
@@ -18,7 +19,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 import masks
-from masks import NO_DATA, PAINT_COLOR, WATER, extract_water_mask, mask_image, misalignment, score
+from masks import NO_DATA, PAINT_COLOR, WATER, extract_water_mask, mask_image, score
 
 ROOT = Path(__file__).resolve().parent # the project folder
 INPUTS = ROOT / "datasets_processing" / "datasets_converted" # <dataset>/<image>/{VH,optical_rgb,ground_truth*}.png
@@ -159,7 +160,7 @@ def made_with(method, band, sample, model=None):
     model = model or llm.model_name()
     settings = {}
     if method != "voting": # voting makes no call
-        settings.update(max_side=llm.MAX_SIDE, max_aspect_change=llm.MAX_ASPECT_CHANGE)
+        settings.update(max_side=llm.MAX_SIDE)
         if model.startswith("claude-"): # only Claude answers with outlines (any Claude model, not only the default)
             settings["outline_note"] = hashlib.sha256(llm.OUTLINE_NOTE.encode()).hexdigest()[:16]
     if "crop_and_paste" in method:
@@ -215,20 +216,15 @@ def check(folder, sample, band, method, model=None, ignore=()):
     return None
 
 
-# The mask of one step (read from the model's picture, or given) and its scores, rounded as saved in scores.csv, with the shift of
-# the picture against the input (blank without a picture, or when almost all of it is painted and the shift cannot be measured)
+# The mask of one step (read from the model's picture, or given) and its scores, rounded as saved in scores.csv
 def measured(input_picture, gt, color, painted=None, mask=None):
-    shift = ""
     if painted is not None:
         mask = extract_water_mask(input_picture, painted, color=color)
-        shift = misalignment(input_picture, painted, color)
-        shift = "" if np.isnan(shift) else round(shift, 1)
-    scores = {k: round(v, 4) if isinstance(v, float) else v for k, v in score(gt, mask).items()}
-    return mask, {**scores, "shift_px": shift}
+    return mask, {k: round(v, 4) if isinstance(v, float) else v for k, v in score(gt, mask).items()}
 
 
 def write_rows(folder, rows):
-    columns = list(dict.fromkeys(k for row in rows for k in row)) # older rows can miss a column (n_both, shift_px)
+    columns = list(dict.fromkeys(k for row in rows for k in row)) # older rows can miss a column (n_both)
     with open(folder / "scores.csv", "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=columns, restval="")
         writer.writeheader()
@@ -236,7 +232,7 @@ def write_rows(folder, rows):
 
 
 # Reads the saved pictures of a zero_shot or oracle_generator run again with the mask reader in use (masks.THRESHOLDS): masks,
-# scores and shifts are made again, run.json records the thresholds. No call, no cost. Each of their calls stands alone, so this is
+# scores are made again, run.json records the thresholds. No call, no cost. Each of their calls stands alone, so this is
 # what the run would have scored. Not for loop methods: their later steps depended on the masks the critic saw, run them again
 # Refused if the run is stale for any other reason than the thresholds
 def reread(method, band, sample, model=None):
@@ -256,6 +252,7 @@ def reread(method, band, sample, model=None):
         painted.load()
         mask, scores = measured(picture, gt, color, painted)
         masks_now.append(mask)
+        row.pop("shift_px", None) # a column of older code (a shift estimate), no longer made
         row.update(scores)
     for row, mask in zip(rows, masks_now):
         mask_image(mask).save(folder / f"step_{row['step']}_mask.png")
@@ -296,12 +293,11 @@ class Run:
         mask_image(mask).save(self.dir / f"step_{step}_mask.png")
         if text is not None:
             (self.dir / f"step_{step}_critique.txt").write_text(text)
-        shift = scores["shift_px"]
         self.rows.append({"step": step, **scores, "model_version": self.llm.last_model_version, "reply": self.llm.last_reply, "note": note})
         reply = self.llm.last_reply
         self.llm.last_model_version = self.llm.last_reply = "" # so a step without a call (a start, a vote, a failed call) does not inherit them
         print(f"    step {step}: IoU {scores['iou']:.3f}  (precision {scores['precision']:.2f}, recall {scores['recall']:.2f})"
-              + (f"  shift {shift} px" if shift else "") + (f"  reply {reply}" if reply else ""))
+              + (f"  reply {reply}" if reply else ""))
         write_rows(self.dir, self.rows) # after every step, so a crash keeps what is done
 
     # Saves an extra picture

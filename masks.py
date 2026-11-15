@@ -26,8 +26,7 @@ THRESHOLDS = {"blue": (10, None), "magenta": (25, 10)} # (bluer_by, blue_by)
 
 def extract_water_mask(original, painted, color="blue", thresholds=None):
     bluer_by, blue_by = thresholds or THRESHOLDS[color]
-    if painted.size != original.size:
-        painted = painted.resize(original.size, Image.BILINEAR) # some calls come back at another size
+    assert painted.size == original.size, f"picture {painted.size} and input {original.size} differ: llm.paint resizes, and says so"
     before = np.asarray(original.convert("RGB"), dtype=np.int16) # int16 so differences can be negative
     after = np.asarray(painted.convert("RGB"), dtype=np.int16)
     up, other, _ = COLORS[color]
@@ -41,40 +40,6 @@ def extract_water_mask(original, painted, color="blue", thresholds=None):
     need = np.minimum(blue_by, 255 - before[:, :, list(up)])
     more = np.all(after[:, :, list(up)] - before[:, :, list(up)] >= need, axis=2)
     return toward & more
-
-
-# How far the model's picture is shifted against the input, in pixels: the peak of the cross-correlation of the brightness,
-# on the pixels that were not painted (painting changes the water, the land pins down the shift). 0 = lined up
-# The masks are scored pixel by pixel, so a moved or re-framed picture scores low for the wrong reason. A diagnostic, not exact:
-# selftest.py moves painted pictures (also blurred and JPEG-compressed) of the 60 test images by known amounts, all within 2 px
-# A picture almost all painted has nothing left to line up on (3 test tiles that are 98-100% water gave false shifts of 85-235 px):
-# below MIN_UNPAINTED of the pixels the shift is not measured, NaN (the test images are at 0-2% or at 34% and more)
-# Black pixels (no data, or darker than the gray range, or the empty edge of a moved picture) have no texture and are left out
-# The search goes up to MAX_SHIFT px each way, because a far peak is a false match (with the SAR reader at 10, a blurred 66%-water
-# tile moved by 6 px read 155 px without the limit). A peak at the edge of the search is reported as MAX_SHIFT: "MAX_SHIFT or more".
-# Tested (selftest.py, 2026-11-13) on the 60 SAR images moved by 0-21 px, exact, blurred and JPEG: 0 of 900 off by more than 2 px.
-# Limit: a much larger shift can be missed. Moved by 85 px, 2 of 56 images read 0 (41 read MAX_SHIFT). All 28 real replies so far: 0
-MIN_UNPAINTED = 0.1
-MAX_SHIFT = 32
-
-def misalignment(original, painted, color="blue"):
-    if painted.size != original.size:
-        painted = painted.resize(original.size, Image.BILINEAR)
-    a, b = (np.asarray(p.convert("L"), dtype=float) for p in (original, painted))
-    keep = ~extract_water_mask(original, painted, color=color) & (a > 0) & (b > 0)
-    if keep.mean() < MIN_UNPAINTED:
-        return float("nan")
-    a, b = ((x - x[keep].mean()) * keep for x in (a, b))
-    corr = np.fft.ifft2(np.fft.fft2(a) * np.conj(np.fft.fft2(b))).real
-    k = np.fft.fft2(keep.astype(float))
-    overlap = np.fft.ifft2(k * np.conj(k)).real # pixels kept in both at each shift, so the shared mask does not favour 0
-    rows, cols = (np.fft.fftfreq(n, 1 / n).round().astype(int) for n in a.shape) # the shift of each row and column: 0, 1, .., -1
-    near = (np.abs(rows)[:, None] <= MAX_SHIFT) & (np.abs(cols)[None, :] <= MAX_SHIFT)
-    peak = np.unravel_index(np.argmax(np.where(near, corr / np.maximum(overlap, 1), -np.inf)), a.shape)
-    dy, dx = rows[peak[0]], cols[peak[1]]
-    if max(abs(dy), abs(dx)) >= MAX_SHIFT:
-        return float(MAX_SHIFT) # at the edge of the search: this much or more
-    return float(np.hypot(dy, dx))
 
 
 # Mean of every k x k square of the picture, smooths the speckle (analyze.py baseline and select_images.py use it)
@@ -92,11 +57,6 @@ def overlay(image, mask, color="blue"):
         painted[:, c] = np.maximum(painted[:, c], np.minimum(pixels[mask][:, c] + 10, 255))
     pixels[mask] = painted
     return Image.fromarray(np.round(pixels).astype(np.uint8))
-
-# The model's picture as the critic sees it: the mask taken from it, painted on the input in our colour
-# So the critic judges exactly what is scored, the same kind of picture as in the crop and paste methods
-def mask_overlay(image, painted, color="blue"):
-    return overlay(image, extract_water_mask(image, painted, color=color), color)
 
 # Fills the polygons (lists of [x, y]) and cuts the holes out again, returns a True/False mask of this size
 def polygons_to_mask(polygons, holes, size):

@@ -35,8 +35,6 @@ class Result:
             self.n = planned_n(folder) if method == "voting" else len(rows) - 1 # votes (run.json), or cycles
             self.start = None if method == "voting" else self.start
         self.best = max(ious) # picked with the ground truth, a ceiling
-        shifts = [float(r["shift_px"]) for r in rows if r.get("shift_px") not in (None, "")]
-        self.shift = max(shifts) if shifts else None
         loop = method not in CALL_METHODS and method != "voting"
         notes = [r.get("note", "") for r in rows[1:]] if loop else [] # the loop steps: how many changed nothing, and why
         self.noop = sum("nothing changed" in t for t in notes) / len(notes) if notes else None
@@ -110,12 +108,11 @@ def models_and_bands(args):
 #   vs_zero mean of (result - zero-shot). For voting: voting minus the mean single call
 #   noop    share of the loop steps that changed nothing (a failed call, an unreadable or refused box); refused = refused boxes only
 #   failed  failed model calls over the images (call methods: failures.csv, retried; loop methods: steps noted "call failed")
-#   shift   the largest shift of a model picture against the input, in pixels (masks.misalignment), mean over the images
 #   dry     on the images with less than DRY water: mean share of the image painted as water (0 = right)
 def summary(args):
     out = []
     header = ["model", "band", "dataset", "method", "images", "own", "n", "start", "result", "best", "pooled", "wet", "vs_zero",
-              "noop", "refused", "failed", "shift", "dry"]
+              "noop", "refused", "failed", "dry"]
     for model, band in models_and_bands(args):
         results = load_results(model, band)
         for dataset in DATASETS:
@@ -141,8 +138,7 @@ def summary(args):
                 out.append([model, band, dataset, method, len(r), len(by), "mixed" if len(ns) > 1 else (ns.pop() or "-"),
                             mean([x.start for x in r]), mean([x.iou for x in r]), mean([x.best for x in r]),
                             f"{pooled([u for x in r for u in x.used]):.3f}", mean(wet), mean(pairs) if pairs else "-",
-                            mean([x.noop for x in r], 2), mean([x.refused for x in r], 2), sum(x.failed for x in r),
-                            mean([x.shift for x in r], 1), mean(dry)])
+                            mean([x.noop for x in r], 2), mean([x.refused for x in r], 2), sum(x.failed for x in r), mean(dry)])
     if not out:
         raise SystemExit("no results yet, run something with run.py first")
     widths = [max(len(str(row[i])) for row in [header, *out]) + 2 for i in range(len(header))]

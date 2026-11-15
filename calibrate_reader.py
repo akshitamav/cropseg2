@@ -21,7 +21,7 @@ from PIL import Image
 import llm
 from data import INPUTS, NO_DATA, ROOT, Sample, load_samples
 from masks import box_mean, extract_water_mask
-from methods import ZERO_SHOT_PROMPT
+from prompts import ZERO_SHOT_PROMPT
 
 SEED, PER_DATASET = 2027, (("sen1floods11", 4), ("s1s2_water", 3), ("geoid_flood", 3))
 # The draw that picked them (2026-11-13), and its result: draw() must give exactly this list, so the calls are not repeated

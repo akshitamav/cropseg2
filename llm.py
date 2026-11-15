@@ -3,8 +3,9 @@
 #   paint(prompt, images, size)   a picture back, with the water painted (blue, or magenta on the optical pictures)
 #   ask(prompt, images)           text back
 # provider "fake" calls nothing and costs nothing, results go to runs/fake/. It paints the darkest pixels, and on purpose
-# misbehaves the way real models do (FAKE_PAINTS, FAKE_ANSWERS): no picture, a re-framed or shifted picture, boxes in other
+# misbehaves the way real models do (FAKE_PAINTS, FAKE_ANSWERS): no picture, a picture of another size, boxes in other
 # formats and scales, unreadable answers, critiques that say "radar" or "blue". selftest.py checks every one is handled
+# The model's picture is used as it comes back: only resized to the input's size when it is another size, and the output says so
 # LangChain retries network errors by itself (max_retries). A rate limit that outlasts those is waited out here (RATE_WAITS)
 # LangChain and the keys are only loaded on the first call, so the analysis scripts can import this file without them
 import base64
@@ -19,12 +20,12 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 from masks import overlay, polygons_to_mask
+from prompts import OUTLINE_NOTE
 
 MODELS = {"gemini": "gemini-nano-banana-2.1", "chatgpt": "gpt-4o", "claude": "claude-opus-5-5", "fake": "fake"}
 PROVIDERS = tuple(MODELS)
 provider = "gemini" # the one in use
-MAX_SIDE = 1536 # bigger images are shrunk before sending
-MAX_ASPECT_CHANGE = 0.02 # a reply whose width / height differs more than this from the input's was re-framed, see paint()
+MAX_SIDE = 1536 # bigger images are shrunk before sending (the output says so; the 60 test images are 512 x 512)
 paint_color = "blue" # the colour the water is painted in (masks.COLORS), run.py sets magenta for the optical pictures
 rewrite = None # a function applied to every prompt before it is sent, run.py sets one for the optical pictures
 last_model_version = "" # the model version the last reply reported (response_metadata["model_name"]), data.Run saves it per step
@@ -38,15 +39,6 @@ OUT_OF_CREDITS = ("prepayment", "credits are depleted", "insufficient_quota", "c
 RATE_LIMITED = ("429", "resource_exhausted", "rate limit", "rate_limit", "too many requests")
 RATE_WAITS = (30, 60, 120, 240)
 
-# Claude cannot draw, so this goes in front of the prompt and it answers with outlines of the water instead
-OUTLINE_NOTE = (
-    "You cannot draw images. Wherever the instructions below ask for an image with a coloured overlay, answer with the outline "
-    "of the water instead. Reply with JSON only, in this form:\n"
-    '{{"polygons": [[[x, y], [x, y], ...], ...], "holes": [[[x, y], ...], ...]}}\n'
-    "One polygon per separate water area. 'holes' lists land inside water (use [] if none). The coordinates are for the "
-    "FIRST image, which is {w} pixels wide and {h} pixels tall: x goes right, y goes down, the origin is the top-left corner.\n\n"
-)
-
 # A run stops on these (run.py), the methods never catch them
 class StopRun(Exception):
     pass
@@ -57,7 +49,7 @@ class OutOfCredits(StopRun): # the money ran out
 class ServiceDown(StopRun): # MAX_FAILS_IN_A_ROW calls failed one after the other: an outage, a bad key or a bad model name
     pass
 
-# The model call failed: an API or network error, no picture, an unreadable or re-framed picture, no outlines. Raised only here, so the
+# The model call failed: an API or network error, no picture, an unreadable picture, no outlines. Raised only here, so the
 # methods can turn exactly these into a logged step (methods.tried, methods.retried); any other error is a bug in our code and crashes
 class CallFailed(Exception):
     pass
@@ -102,6 +94,7 @@ def shrink(image):
     scale = MAX_SIDE / max(image.size)
     if scale >= 1:
         return image
+    print(f"    input {image.width}x{image.height} shrunk to {round(image.width * scale)}x{round(image.height * scale)} before sending", flush=True)
     return image.resize((round(image.width * scale), round(image.height * scale)), Image.LANCZOS)
 
 # The errors the providers' libraries raise for a failed call (API, quota, network), checked in the installed versions:
@@ -176,7 +169,7 @@ def ask_as_is(prompt, images):
 
 # ---- the fake model. Each misbehaviour comes back on a fixed rhythm of calls, so a run of a few images meets all of them
 fake_paints, fake_asks = itertools.count(1), itertools.count(1)
-FAKE_PAINTS = {7: "no picture", 11: "re-framed", 13: "shifted 6 px"} # every 7th, 11th, 13th paint call
+FAKE_PAINTS = {7: "no picture", 11: "another shape", 5: "twice the size"} # every 7th, 11th, 5th paint call (7 first)
 FAKE_ANSWERS = [ # the critic's answers in turn, (x1, y1, x2, y2) filled in. Every 9th answer is a failed call instead
     "Action: ADD\nRegion: a dark patch\nBoundingBox: x1={x1}, y1={y1}, x2={x2}, y2={y2}\nImageSize: width={w}, height={h}",
     "Action: REMOVE\nBoundingBox: [ymin, xmin, ymax, xmax] = [{y1}, {x1}, {y2}, {x2}]", # Gemini's own order, labelled
@@ -202,11 +195,11 @@ def fake_picture(images, size):
         raise CallFailed("fake answered without a picture")
     gray = np.asarray(images[0].convert("L"), dtype=float)
     share = np.random.default_rng(n).uniform(15, 35) # seeded by the call number, so fake runs repeat exactly
-    picture = overlay(images[0], gray < np.percentile(gray, share), paint_color).resize(size, Image.NEAREST)
+    picture = overlay(images[0], gray < np.percentile(gray, share), paint_color) # at the size it was sent, like a real model
     if n % 11 == 0:
-        return picture.resize((size[0], round(size[1] * 1.3)))
-    if n % 13 == 0:
-        return Image.fromarray(np.roll(np.asarray(picture), (6, 0), axis=(0, 1)))
+        return picture.resize((picture.width, round(picture.height * 1.3)))
+    if n % 5 == 0:
+        return picture.resize((picture.width * 2, picture.height * 2)) # as Gemini does: 1024 x 1024 for a 512 x 512 input
     return picture
 
 # The picture in a reply. Each provider puts it in a different place in the reply
@@ -223,7 +216,7 @@ def find_picture(reply):
     raise CallFailed(f"{provider} answered without a picture")
 
 # Claude: asks for outlines of the water, fills them in, returns the first image with the water in our colour
-def paint_with_outlines(prompt, images, size):
+def paint_with_outlines(prompt, images):
     first = images[0]
     sent = shrink(first)
     text = ask_as_is(OUTLINE_NOTE.format(w=sent.width, h=sent.height) + prompt, images) # prompt is filled in already
@@ -249,11 +242,11 @@ def paint_with_outlines(prompt, images, size):
         mask = polygons_to_mask(original_size(answer["polygons"]), original_size(holes), first.size)
     except (AttributeError, ValueError, KeyError, TypeError) as e:
         raise CallFailed(f"Claude did not answer with usable outlines ({type(e).__name__}: {e}): {text[:200]!r}") from e
-    return overlay(first, mask, paint_color).resize(size, Image.NEAREST)
+    return overlay(first, mask, paint_color)
 
-# Picture back with the water painted, resized to `size` so it lines up with the input
-# A picture of another shape was re-framed: stretching it back would move the water, so it is refused. A 2% change is at most
-# 5 pixels on 512. A shift at the same shape is not caught here, data.Run saves masks.misalignment of every picture
+# Picture back with the water painted. It is used as the model sent it, except: when it is not `size` (the input's size, or the
+# crop's), it is resized to `size` so it can be compared pixel by pixel with the input, and the output says so. Nothing else is
+# done to it (converting to RGB only reads its colours, a picture with transparency is read without it: last_reply has its mode)
 def paint(template, images, size, **fill):
     prompt = prompt_of(template, fill)
     return counted(lambda: draw(prompt, images, size))
@@ -261,11 +254,12 @@ def paint(template, images, size, **fill):
 def draw(prompt, images, size):
     global last_model_version, last_reply
     if provider == "claude":
+        picture = paint_with_outlines(prompt, images)
         last_reply = "outlines"
-        return paint_with_outlines(prompt, images, size)
-    if provider == "fake":
+    elif provider == "fake":
         last_model_version = "fake"
         picture = fake_picture(images, size)
+        last_reply = f"fake {picture.mode} {picture.width}x{picture.height}"
     else:
         reply = send(prompt, images, draws=True)
         try: # a malformed reply (missing keys, bad base64, bytes that are not an image, a cut-off image) is the model's failure, not ours
@@ -273,7 +267,9 @@ def draw(prompt, images, size):
             picture.load() # Image.open reads only the header: the pixels of a cut-off picture fail here, inside the try
         except (KeyError, IndexError, ValueError, OSError) as e:
             raise CallFailed(f"{provider} answered with an unreadable picture: {type(e).__name__}: {e}") from e
-    last_reply = f"{picture.format or provider} {picture.mode} {picture.width}x{picture.height}" # the fake's has no file format: "fake"
-    if abs(picture.width / picture.height - size[0] / size[1]) > MAX_ASPECT_CHANGE * size[0] / size[1]:
-        raise CallFailed(f"{provider} answered with a picture of another shape {picture.size} than the input {size}")
-    return picture.convert("RGB").resize(size, Image.BILINEAR)
+        last_reply = f"{picture.format} {picture.mode} {picture.width}x{picture.height}"
+    picture = picture.convert("RGB")
+    if picture.size != size:
+        print(f"    the model's picture is {picture.width}x{picture.height}, resized to {size[0]}x{size[1]} to compare it with the input", flush=True)
+        picture = picture.resize(size, Image.BILINEAR)
+    return picture
