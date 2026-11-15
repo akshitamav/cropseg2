@@ -1,0 +1,28 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# too big for git, remade by the scripts
+datasets_download/datasets/
+datasets_processing/datasets_converted/
+runs/
+results/
+results_gallery/
+
+# old and unused material
+unused/
+
+# no images anywhere (pictures, masks, tiles): the scripts remake them, the code is what is versioned
+*.png
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+*.zip
+
+# kept: the baseline table selftest.py checks against
+!results/
+results/*
+!results/baseline.csv

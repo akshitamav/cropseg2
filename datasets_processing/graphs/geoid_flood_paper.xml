@@ -1,0 +1,30 @@
+<!-- GEOID-Flood as the paper's loader does it: linear => 10*log10 dB, NO speckle filter, then dB => 0..255 (VV -25..0, VH: the dataset's window in data.VH_WINDOW_DB, ${vhOffset} = minus its lowest dB, ${vhWidth} = its width), then cut one image tile (${region} = "x,y,width,height"), 8-bit VV and VH tif
+     the paper has no 8-bit step, the VV window is the one of the other datasets
+     max(x, 1e-6) avoids log(0), the bands are called band_1 (VV) and band_2 (VH) -->
+<graph id="geoid_flood">
+  <version>1.0</version>
+  <node id="Read">
+    <operator>Read</operator>
+    <parameters><file>${input}</file></parameters>
+  </node>
+  <node id="ToDbAnd8bit">
+    <operator>BandMaths</operator>
+    <sources><sourceProduct refid="Read"/></sources>
+    <parameters>
+      <targetBands>
+        <targetBand><name>VV</name><type>uint8</type><expression>max(0, min(255, (10 * log10(max(band_1, 0.000001)) + 25.0) / 25.0 * 255.0))</expression></targetBand>
+        <targetBand><name>VH</name><type>uint8</type><expression>max(0, min(255, (10 * log10(max(band_2, 0.000001)) + ${vhOffset}) / ${vhWidth} * 255.0))</expression></targetBand>
+      </targetBands>
+    </parameters>
+  </node>
+  <node id="Tile">
+    <operator>Subset</operator>
+    <sources><sourceProduct refid="ToDbAnd8bit"/></sources>
+    <parameters><region>${region}</region><copyMetadata>false</copyMetadata></parameters>
+  </node>
+  <node id="Write">
+    <operator>Write</operator>
+    <sources><sourceProduct refid="Tile"/></sources>
+    <parameters><file>${output}</file><formatName>GeoTIFF</formatName></parameters>
+  </node>
+</graph>

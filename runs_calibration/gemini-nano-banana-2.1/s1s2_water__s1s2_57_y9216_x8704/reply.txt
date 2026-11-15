@@ -1,0 +1,2 @@
+model_version gemini-nano-banana-2.1
+reply JPEG RGB 1024x1024

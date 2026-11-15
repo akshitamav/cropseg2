@@ -1,0 +1,279 @@
+# Talks to the models (Gemini, ChatGPT, Claude) through LangChain. Only Gemini has been tested on the real API
+# The methods use two functions:
+#   paint(prompt, images, size)   a picture back, with the water painted (blue, or magenta on the optical pictures)
+#   ask(prompt, images)           text back
+# provider "fake" calls nothing and costs nothing, results go to runs/fake/. It paints the darkest pixels, and on purpose
+# misbehaves the way real models do (FAKE_PAINTS, FAKE_ANSWERS): no picture, a re-framed or shifted picture, boxes in other
+# formats and scales, unreadable answers, critiques that say "radar" or "blue". selftest.py checks every one is handled
+# LangChain retries network errors by itself (max_retries). A rate limit that outlasts those is waited out here (RATE_WAITS)
+# LangChain and the keys are only loaded on the first call, so the analysis scripts can import this file without them
+import base64
+import io
+import itertools
+import json
+import math
+import re
+import time
+from functools import cache
+from pathlib import Path
+import numpy as np
+from PIL import Image
+from masks import overlay, polygons_to_mask
+
+MODELS = {"gemini": "gemini-nano-banana-2.1", "chatgpt": "gpt-4o", "claude": "claude-opus-5-5", "fake": "fake"}
+PROVIDERS = tuple(MODELS)
+provider = "gemini" # the one in use
+MAX_SIDE = 1536 # bigger images are shrunk before sending
+MAX_ASPECT_CHANGE = 0.02 # a reply whose width / height differs more than this from the input's was re-framed, see paint()
+paint_color = "blue" # the colour the water is painted in (masks.COLORS), run.py sets magenta for the optical pictures
+rewrite = None # a function applied to every prompt before it is sent, run.py sets one for the optical pictures
+last_model_version = "" # the model version the last reply reported (response_metadata["model_name"]), data.Run saves it per step
+last_reply = "" # the file format, mode and size of the last picture a model sent (e.g. "PNG RGB 1024x1024"), data.Run saves it per
+                # step: a JPEG blurs the painted edges, an RGBA one is read without its transparency, and the bytes are not kept
+
+# Words in an error that mean the money ran out. Not "exceeded your current quota": Gemini says that for a per-minute
+# rate limit too (OpenAI's real one also says insufficient_quota, which is listed)
+OUT_OF_CREDITS = ("prepayment", "credits are depleted", "insufficient_quota", "credit balance is too low")
+# Words in an error that mean a rate limit, waited out with these pauses (seconds) before the call fails
+RATE_LIMITED = ("429", "resource_exhausted", "rate limit", "rate_limit", "too many requests")
+RATE_WAITS = (30, 60, 120, 240)
+
+# Claude cannot draw, so this goes in front of the prompt and it answers with outlines of the water instead
+OUTLINE_NOTE = (
+    "You cannot draw images. Wherever the instructions below ask for an image with a coloured overlay, answer with the outline "
+    "of the water instead. Reply with JSON only, in this form:\n"
+    '{{"polygons": [[[x, y], [x, y], ...], ...], "holes": [[[x, y], ...], ...]}}\n'
+    "One polygon per separate water area. 'holes' lists land inside water (use [] if none). The coordinates are for the "
+    "FIRST image, which is {w} pixels wide and {h} pixels tall: x goes right, y goes down, the origin is the top-left corner.\n\n"
+)
+
+# A run stops on these (run.py), the methods never catch them
+class StopRun(Exception):
+    pass
+
+class OutOfCredits(StopRun): # the money ran out
+    pass
+
+class ServiceDown(StopRun): # MAX_FAILS_IN_A_ROW calls failed one after the other: an outage, a bad key or a bad model name
+    pass
+
+# The model call failed: an API or network error, no picture, an unreadable or re-framed picture, no outlines. Raised only here, so the
+# methods can turn exactly these into a logged step (methods.tried, methods.retried); any other error is a bug in our code and crashes
+class CallFailed(Exception):
+    pass
+
+# The loop methods turn a failed call into a step that changes nothing (methods.py). So that an outage cannot fill the runs
+# with such steps, this many failures in a row stop the run instead
+MAX_FAILS_IN_A_ROW = 5
+fails_in_a_row = 0
+
+# Chooses the provider, and optionally another model of that provider (e.g. gemini-3.1-flash-image)
+def use(name, model=None):
+    global provider
+    if name not in PROVIDERS:
+        raise ValueError(f"unknown provider '{name}', use one of {PROVIDERS}")
+    provider = name
+    if model:
+        MODELS[name] = model
+
+# The model in use, data.py puts it in the results path
+def model_name():
+    return MODELS[provider]
+
+# The LangChain chat model of a provider and model name, draws=True means it may answer with a picture
+@cache
+def chat_model(name, model, draws):
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent / ".env") # the API keys
+    if name == "gemini":
+        from langchain_google_genai import ChatGoogleGenerativeAI
+        return ChatGoogleGenerativeAI(model=model, response_modalities=["IMAGE", "TEXT"] if draws else ["TEXT"], max_retries=3)
+    if name == "chatgpt":
+        from langchain_openai import ChatOpenAI
+        chat = ChatOpenAI(model=model, max_retries=3)
+        # PNG asked for explicitly: a JPEG blurs the painted edges. Gemini cannot be asked (output_mime_type is Vertex AI only,
+        # google-genai 2.33.0 types.ImageConfig), so its format is only recorded (last_reply)
+        return chat.bind_tools([{"type": "image_generation", "quality": "medium", "output_format": "png"}]) if draws else chat
+    from langchain_anthropic import ChatAnthropic
+    return ChatAnthropic(model=model, max_tokens=16000, max_retries=3)
+
+# Shrinks an image if its long side is above MAX_SIDE
+def shrink(image):
+    scale = MAX_SIDE / max(image.size)
+    if scale >= 1:
+        return image
+    return image.resize((round(image.width * scale), round(image.height * scale)), Image.LANCZOS)
+
+# The errors the providers' libraries raise for a failed call (API, quota, network), checked in the installed versions:
+# google-genai, langchain-google-genai and langchain-core wrap Gemini's; openai and anthropic have one base each; httpx = network.
+# Only these become CallFailed: any other error (a TypeError from how we built the message, ...) is a bug in our code and crashes
+def provider_errors():
+    import anthropic
+    import google.genai.errors
+    import httpx
+    import openai
+    from langchain_core.exceptions import ModelError
+    from langchain_google_genai._common import GoogleGenerativeAIError
+    return (google.genai.errors.APIError, GoogleGenerativeAIError, ModelError, openai.OpenAIError, anthropic.AnthropicError,
+            httpx.HTTPError)
+
+# Sends the images and then the prompt, returns the model's reply
+def send(prompt, images, draws):
+    global last_model_version
+    from langchain_core.messages import HumanMessage
+    parts = []
+    for image in images:
+        buffer = io.BytesIO()
+        shrink(image).save(buffer, format="PNG")
+        parts.append({"type": "image", "base64": base64.b64encode(buffer.getvalue()).decode(), "mime_type": "image/png"})
+    parts.append({"type": "text", "text": prompt})
+    for wait in (*RATE_WAITS, None):
+        try:
+            reply = chat_model(provider, MODELS[provider], draws).invoke([HumanMessage(content=parts)])
+            # langchain-google-genai 4.4.2 puts the API's model_version here (chat_models.py, _response_to_result)
+            last_model_version = reply.response_metadata.get("model_name", "")
+            return reply
+        except provider_errors() as e:
+            message = str(e).lower()
+            if any(words in message for words in OUT_OF_CREDITS):
+                raise OutOfCredits(str(e)) from e
+            if wait is None or not any(words in message for words in RATE_LIMITED):
+                raise CallFailed(f"{type(e).__name__}: {e}") from e
+            print(f"    rate limited, waiting {wait} s", flush=True)
+            time.sleep(wait)
+
+# The prompt as it is sent: the template with the SAR words swapped (run.py, optical pictures), THEN the values put in.
+# So a critic's words passed in `fill` are sent as the critic wrote them
+def prompt_of(template, fill):
+    template = rewrite(template) if rewrite else template
+    return template.format(**fill) if fill else template
+
+# Runs one call, counting failed calls in a row (MAX_FAILS_IN_A_ROW). Errors other than CallFailed pass through uncounted
+def counted(call):
+    global fails_in_a_row
+    try:
+        result = call()
+    except CallFailed as e:
+        fails_in_a_row += 1
+        if fails_in_a_row >= MAX_FAILS_IN_A_ROW:
+            raise ServiceDown(f"{fails_in_a_row} calls in a row failed, the last: {type(e).__name__}: {e}") from e
+        raise
+    fails_in_a_row = 0
+    return result
+
+# Text answer to a question about the images, all text parts of the reply (Gemini can split one answer into several;
+# keeping only the last one cut answers short. The critic parsers take the last box if a draft comes first)
+def ask(template, images, **fill):
+    prompt = prompt_of(template, fill)
+    return counted(lambda: ask_as_is(prompt, images))
+
+def ask_as_is(prompt, images):
+    global last_model_version
+    if provider == "fake":
+        last_model_version = "fake"
+        return fake_answer(images[0].size)
+    return send(prompt, images, draws=False).text.strip()
+
+# ---- the fake model. Each misbehaviour comes back on a fixed rhythm of calls, so a run of a few images meets all of them
+fake_paints, fake_asks = itertools.count(1), itertools.count(1)
+FAKE_PAINTS = {7: "no picture", 11: "re-framed", 13: "shifted 6 px"} # every 7th, 11th, 13th paint call
+FAKE_ANSWERS = [ # the critic's answers in turn, (x1, y1, x2, y2) filled in. Every 9th answer is a failed call instead
+    "Action: ADD\nRegion: a dark patch\nBoundingBox: x1={x1}, y1={y1}, x2={x2}, y2={y2}\nImageSize: width={w}, height={h}",
+    "Action: REMOVE\nBoundingBox: [ymin, xmin, ymax, xmax] = [{y1}, {x1}, {y2}, {x2}]", # Gemini's own order, labelled
+    "**Action:** ADD\n**BoundingBox:** (x1, y1) = ({x1}, {y1}), (x2, y2) = ({x2}, {y2})",
+    "Action: ADD\nBoundingBox: x1=100, y1=600, x2=400, y2=900", # a 0..1000 box, outside the image: refused
+    "The segmentation looks reasonable overall.", # no box: nothing changes
+    'Action: ADD\nBoundingBox: {{"box_2d": [{y1}, {x1}, {y2}, {x2}]}}', # Gemini's own 0..1000 format: refused
+    "The radar shadow is fine, but the dark blue lake at top-left was missed.\nAction: ADD\nBoundingBox: x1={x1}, y1={y1}, x2={x2}, y2={y2}",
+    "Draft: Action: REMOVE BoundingBox: x1=1, y1=1, x2=9, y2=9\n\nFinal:\nAction: ADD\nBoundingBox: x1={x1}, y1={y1}, x2={x2}, y2={y2}",
+]
+
+def fake_answer(size):
+    n = next(fake_asks)
+    if n % 9 == 0:
+        raise CallFailed("fake critic call failed")
+    w, h = size
+    return FAKE_ANSWERS[n % len(FAKE_ANSWERS)].format(x1=w // 5, y1=h // 4, x2=w // 3, y2=h // 2, w=w, h=h)
+
+# The darkest 15 to 35% of the first image painted, a different share on every call like a real model
+def fake_picture(images, size):
+    n = next(fake_paints)
+    if n % 7 == 0:
+        raise CallFailed("fake answered without a picture")
+    gray = np.asarray(images[0].convert("L"), dtype=float)
+    share = np.random.default_rng(n).uniform(15, 35) # seeded by the call number, so fake runs repeat exactly
+    picture = overlay(images[0], gray < np.percentile(gray, share), paint_color).resize(size, Image.NEAREST)
+    if n % 11 == 0:
+        return picture.resize((size[0], round(size[1] * 1.3)))
+    if n % 13 == 0:
+        return Image.fromarray(np.roll(np.asarray(picture), (6, 0), axis=(0, 1)))
+    return picture
+
+# The picture in a reply. Each provider puts it in a different place in the reply
+def find_picture(reply):
+    blocks = reply.content if isinstance(reply.content, list) else []
+    blocks = [b for b in blocks if isinstance(b, dict)] + reply.additional_kwargs.get("tool_outputs", [])
+    for block in blocks:
+        if block.get("type") == "image_url": # Gemini
+            return base64.b64decode(block["image_url"]["url"].split(",", 1)[1])
+        if block.get("type") == "image": # standard LangChain picture
+            return base64.b64decode(block["base64"])
+        if block.get("type") == "image_generation_call": # ChatGPT
+            return base64.b64decode(block["result"])
+    raise CallFailed(f"{provider} answered without a picture")
+
+# Claude: asks for outlines of the water, fills them in, returns the first image with the water in our colour
+def paint_with_outlines(prompt, images, size):
+    first = images[0]
+    sent = shrink(first)
+    text = ask_as_is(OUTLINE_NOTE.format(w=sent.width, h=sent.height) + prompt, images) # prompt is filled in already
+    grow = first.width / sent.width # the coordinates are for the shrunk image, this brings them back
+
+    def point(x, y): # two numbers (or numbers written as text; not true/false), finite, inside the picture (2 px slack, as for boxes)
+        if isinstance(x, bool) or isinstance(y, bool):
+            raise ValueError(f"point ({x!r}, {y!r}) is not two numbers")
+        x, y = float(x), float(y)
+        if not (math.isfinite(x) and math.isfinite(y) and -2 <= x <= sent.width + 2 and -2 <= y <= sent.height + 2):
+            raise ValueError(f"point ({x}, {y}) is not inside the {sent.width} x {sent.height} picture")
+        return [x * grow, y * grow]
+    original_size = lambda shapes: [[point(x, y) for x, y in shape] for shape in shapes]
+    try: # anything malformed (no JSON, no polygons, points that are not two numbers) is a failed call, not a crash
+        answer = json.loads(re.search(r"\{.*\}", text, re.S).group(0)) # the JSON part, even if there are words around it
+        holes = answer.get("holes")
+        holes = [] if holes is None else holes # missing or null: none; {} or "" are not a list and are refused below
+        if not isinstance(answer.get("polygons"), list) or not isinstance(holes, list):
+            raise ValueError("polygons (and holes, if given) must be lists")
+        values = [float(v) for shape in answer["polygons"] for p in shape for v in p]
+        if values and all(abs(v) <= 1 for v in values):
+            raise ValueError("every coordinate is between -1 and 1: fractions of the picture, not the pixels asked for")
+        mask = polygons_to_mask(original_size(answer["polygons"]), original_size(holes), first.size)
+    except (AttributeError, ValueError, KeyError, TypeError) as e:
+        raise CallFailed(f"Claude did not answer with usable outlines ({type(e).__name__}: {e}): {text[:200]!r}") from e
+    return overlay(first, mask, paint_color).resize(size, Image.NEAREST)
+
+# Picture back with the water painted, resized to `size` so it lines up with the input
+# A picture of another shape was re-framed: stretching it back would move the water, so it is refused. A 2% change is at most
+# 5 pixels on 512. A shift at the same shape is not caught here, data.Run saves masks.misalignment of every picture
+def paint(template, images, size, **fill):
+    prompt = prompt_of(template, fill)
+    return counted(lambda: draw(prompt, images, size))
+
+def draw(prompt, images, size):
+    global last_model_version, last_reply
+    if provider == "claude":
+        last_reply = "outlines"
+        return paint_with_outlines(prompt, images, size)
+    if provider == "fake":
+        last_model_version = "fake"
+        picture = fake_picture(images, size)
+    else:
+        reply = send(prompt, images, draws=True)
+        try: # a malformed reply (missing keys, bad base64, bytes that are not an image, a cut-off image) is the model's failure, not ours
+            picture = Image.open(io.BytesIO(find_picture(reply)))
+            picture.load() # Image.open reads only the header: the pixels of a cut-off picture fail here, inside the try
+        except (KeyError, IndexError, ValueError, OSError) as e:
+            raise CallFailed(f"{provider} answered with an unreadable picture: {type(e).__name__}: {e}") from e
+    last_reply = f"{picture.format or provider} {picture.mode} {picture.width}x{picture.height}" # the fake's has no file format: "fake"
+    if abs(picture.width / picture.height - size[0] / size[1]) > MAX_ASPECT_CHANGE * size[0] / size[1]:
+        raise CallFailed(f"{provider} answered with a picture of another shape {picture.size} than the input {size}")
+    return picture.convert("RGB").resize(size, Image.BILINEAR)

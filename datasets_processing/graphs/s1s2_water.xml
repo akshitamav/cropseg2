@@ -1,0 +1,29 @@
+<!-- S1S2-Water: the 10 m image tile written by convert_s1s2_water.py (dB x 100, float), cut one image tile (${region} = "x,y,width,height"), divide by 100, then dB => 0..255 (VV -25..0, VH: the dataset's window in data.VH_WINDOW_DB, ${vhOffset} = minus its lowest dB, ${vhWidth} = its width), 8-bit VV and VH tif
+     decimal constants (100.0, 25.0) because SNAP rounds integer divisions to whole numbers -->
+<graph id="s1s2_water">
+  <version>1.0</version>
+  <node id="Read">
+    <operator>Read</operator>
+    <parameters><file>${input}</file></parameters>
+  </node>
+  <node id="Tile">
+    <operator>Subset</operator>
+    <sources><sourceProduct refid="Read"/></sources>
+    <parameters><region>${region}</region><copyMetadata>false</copyMetadata></parameters>
+  </node>
+  <node id="To8bit">
+    <operator>BandMaths</operator>
+    <sources><sourceProduct refid="Tile"/></sources>
+    <parameters>
+      <targetBands>
+        <targetBand><name>VV</name><type>uint8</type><expression>max(0, min(255, (band_1 / 100.0 + 25.0) / 25.0 * 255.0))</expression></targetBand>
+        <targetBand><name>VH</name><type>uint8</type><expression>max(0, min(255, (band_2 / 100.0 + ${vhOffset}) / ${vhWidth} * 255.0))</expression></targetBand>
+      </targetBands>
+    </parameters>
+  </node>
+  <node id="Write">
+    <operator>Write</operator>
+    <sources><sourceProduct refid="To8bit"/></sources>
+    <parameters><file>${output}</file><formatName>GeoTIFF</formatName></parameters>
+  </node>
+</graph>
