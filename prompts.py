@@ -10,9 +10,9 @@ ALL_GENERATORS_FINAL_INSTRUCTION = (
 
 
 # zero_shot (and so the start of every loop method, which is zero-shot call 1): one picture in, the painted picture back.
-# Also calibrate_reader.py, on the 10 calibration pictures. The same water hint and size request as every other painting prompt,
-# so that a loop and zero-shot differ only by the loop
-ZERO_SHOT_PROMPT = ("This is a SAR (radar) satellite image. Water appears dark and smooth. Highlight any water with a blue overlay. "
+# Also calibrate_reader.py, on the 10 calibration pictures. The generator prompts say what the image is, not what water looks like in
+# it (D-069), and ask for the same size, so that a loop and zero-shot differ only by the loop
+ZERO_SHOT_PROMPT = ("This is a SAR (radar) satellite image. Highlight any water with a blue overlay. "
                     "Return the image at the same size.")
 
 # oracle_generator: the input and the true mask in, the generator only has to paint the mask it is shown
@@ -26,7 +26,7 @@ ORACLE_GENERATOR_PROMPT = (
 # self_refine: the input and the model's own last picture in, a better picture back
 SELF_REFINE_PROMPT = (
     "I am showing you two images. The first is the original SAR satellite image "
-    "(radar backscatter, water looks dark and smooth). The second is a previous "
+    "(radar backscatter). The second is a previous "
     "attempt at marking water pixels with a blue overlay. "
     "Produce an improved version: paint missed water areas blue and remove blue "
     "from areas that aren't water. Return the image at the same size."
@@ -43,7 +43,7 @@ CRITIC_PROMPT = (
 
 # generator_vs_critic, the generator: the input and the critic's words ({critique}) in, a new painted picture back
 GENERATOR_PROMPT = (
-    "This is a SAR (radar) satellite image. Water appears dark and smooth. "
+    "This is a SAR (radar) satellite image. "
     "A reviewer looked at a previous segmentation and said:\n{critique}\n"
     "Produce a new version of this image with a blue overlay on all water pixels, "
     "fixing the issues the reviewer described. Return the image at the same size."
@@ -82,7 +82,7 @@ SIZE_NOTE = ("\n\nThe image is exactly {w} pixels wide and {h} pixels tall. "
 
 # generator_vs_oracle_critic, the generator: the input and the oracle critic's fix ({fix}) in, a new painted picture back
 FIX_PROMPT = (
-    "This is a SAR (radar) satellite image. Water appears dark and smooth.\n\n"
+    "This is a SAR (radar) satellite image.\n\n"
     "A reviewer looked at a previous segmentation and asks for this one correction:\n{fix}\n\n"
     "Produce a new version of this image with a blue overlay covering all water pixels, applying that correction. "
     "Use the action and bounding box to decide where to add or remove blue. Return the image at the same size."
@@ -90,7 +90,7 @@ FIX_PROMPT = (
 
 # Both crop and paste methods: the square crop around the critic's box in (enlarged to methods.SEND_SIDE), the painted crop back
 CROP_PROMPT = (
-    "This is a small crop of a SAR (radar) satellite image. Water appears dark and smooth. "
+    "This is a small crop of a SAR (radar) satellite image. "
     "Produce a new version of this crop with a blue overlay covering all water pixels. "
     "Leave non-water pixels unchanged. Return the image at the same size."
 )
@@ -117,6 +117,7 @@ OPTICAL_PICTURE: dict[str, tuple[str, str]] = {
 def optical_swaps(picture: str, water: str) -> list[tuple[str, str]]:
     return [
         ("(radar backscatter, water looks dark and smooth)", f"({picture}, water looks {water})"),
+        ("(radar backscatter)", f"({picture})"), # what the picture is, no hint on what water looks like
         ("(water looks dark and smooth)", f"({picture}, water looks {water})"),
         ("water looks dark and smooth", f"water looks {water}"),
         ("Water appears dark and smooth.", f"Water appears {water}."),

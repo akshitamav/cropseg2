@@ -182,9 +182,15 @@ llm.rewrite = optical_prompt("sen1floods11")
 critique = "The radar shadow is fine, but the dark blue lake at top-left was missed."
 sent = llm.prompt_of(GENERATOR_PROMPT, {"critique": critique})
 check("optical: the critic's words are sent as written", critique in sent)
-painting = [p for m in METHODS for p in methods.PROMPTS[m] if "overlay" in p and "Return the image" in p and m != "oracle_generator"]
-check("prompts: zero-shot has the same water hint and size request as the other painting prompts",
-      all(re.search(r"water (appears|looks) dark and smooth", p, re.I) for p in painting) and ZERO_SHOT_PROMPT in painting)
+# The generator prompts (the ones that make a picture) say what the image is, not what to look for in it (D-069)
+generators = [ZERO_SHOT_PROMPT, prompts.ORACLE_GENERATOR_PROMPT, prompts.SELF_REFINE_PROMPT, GENERATOR_PROMPT, prompts.FIX_PROMPT, prompts.CROP_PROMPT]
+HINT = re.compile(r"\b(dark|bright|smooth|rough|looks?|appears?|appearance|texture|shiny)\b", re.I) # words that say what water or land looks like
+check("prompts: the generator prompts are those the methods send, and every one asks for a picture of the same size",
+      all(p in [q for prompt_list in methods.PROMPTS.values() for q in prompt_list] for p in generators) and all("Return the image at the same size." in p for p in generators))
+check("prompts: no generator prompt says what water (or land) looks like in the image", not [p for p in generators if HINT.search(p)],
+      [m.group(0) for p in generators for m in HINT.finditer(p)])
+check("prompts: ... also not in the optical versions, which only name the kind of picture",
+      not [p for d in data.DATASETS for p in generators if HINT.search(optical_prompt(d)(p))])
 check("optical: no prompt keeps the SAR rule 'dark areas missed, bright areas marked'",
       not any("bright areas" in optical_prompt(d)(p) for d in data.DATASETS for m in METHODS for p in methods.PROMPTS[m]))
 check("optical: the template's SAR words and blue are swapped", "SAR" not in sent.replace(critique, "") and "magenta overlay" in sent)
