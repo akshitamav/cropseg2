@@ -12,7 +12,7 @@
 import argparse
 import llm
 from data import BANDS, CALL_METHODS, DATASETS, OPTICAL, Sample, StaleRun, load_samples, reread, status
-from masks import PAINT_COLOR
+from masks import PAINT_COLOR, thresholds_for
 from methods import METHODS, optical_prompt
 
 MODEL_DOWN_IMAGES = 3 # this many images in a row given up for failed model calls look like an outage: the run stops
@@ -95,6 +95,10 @@ def main() -> None:
                         "up-to-date one). zero_shot: the methods built on it then become stale")
     args = parser.parse_args()
     llm.use(args.provider, args.model)
+    try: # before any call is paid for: a model whose paint was never measured is not scored with another model's cutoff
+        thresholds_for(llm.model_name(), PAINT_COLOR[args.band])
+    except ValueError as e:
+        raise SystemExit(str(e))
     samples = load_samples(args.dataset, args.image, args.limit)
     if args.reread:
         if args.method not in CALL_METHODS:

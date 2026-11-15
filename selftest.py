@@ -8,6 +8,7 @@ import io
 import json
 import re
 import shutil
+import sys
 import tempfile
 from argparse import Namespace
 from collections.abc import Callable
@@ -28,6 +29,7 @@ from methods import METHODS, LOOP_METHODS, optical_prompt, parse_critique, self_
 from prompts import GENERATOR_PROMPT, ZERO_SHOT_PROMPT
 
 N = 3 # cycles and calls in the end-to-end runs
+READER = {color: masks.thresholds_for("gemini-nano-banana-2.1", color) for color in ("blue", "magenta")} # the reader the pilot and calibration used
 passed = 0
 
 
@@ -94,7 +96,7 @@ for answer in ['{"polygons": [[["a","b"],["c","d"],["e","f"]]]}', '{"polygons": 
     check(f"outlines: {answer[:40]!r} is a failed call", outcome == "CallFailed", outcome)
 llm.ask_as_is = lambda prompt, images: '{"polygons": [[["1", "1"], [40, 1], [40, 40], [1, 40]]], "holes": null}' # numbers as strings are read
 painted = llm.paint_with_outlines("x", [Image.new("RGB", (64, 64))])
-check("outlines: a good answer is drawn", extract_water_mask(Image.new("RGB", (64, 64)), painted).sum() > 1000)
+check("outlines: a good answer is drawn", extract_water_mask(Image.new("RGB", (64, 64)), painted, "blue", READER["blue"]).sum() > 1000)
 llm.ask_as_is = real_ask
 check("box: Gemini's box_2d (0..1000) is refused", "refused" in box('Action: ADD\nBoundingBox: {"box_2d": [120, 300, 240, 480]}'))
 check("box: an ImageSize other than the image's is refused", "refused" in box("Action: ADD\nBoundingBox: x1=100, y1=200, x2=450, y2=500\nImageSize: width=1000, height=1000"))
@@ -127,18 +129,18 @@ check("tried: a failed model call is a no-op step", methods.tried(lambda: (_ for
 gray = np.arange(256, dtype=np.uint8)[None, :].repeat(4, 0)
 ramp = Image.fromarray(np.stack([gray] * 3, -1))
 for color in ("blue", "magenta"):
-    read = extract_water_mask(ramp, overlay(ramp, np.ones(gray.shape, bool), color), color=color)
+    read = extract_water_mask(ramp, overlay(ramp, np.ones(gray.shape, bool), color), color, READER[color])
     check(f"mask: our {color} overlay is read back at every gray level", read.all(), f"{(~read[0]).sum()} levels missed")
-    check(f"mask: an unpainted picture has no {color} water", not extract_water_mask(ramp, ramp, color=color).any())
+    check(f"mask: an unpainted picture has no {color} water", not extract_water_mask(ramp, ramp, color, READER[color]).any())
 try:
-    extract_water_mask(ramp, ramp.resize((512, 8)))
+    extract_water_mask(ramp, ramp.resize((512, 8)), "blue", READER["blue"])
     outcome = "read"
 except AssertionError:
     outcome = "refused"
 check("mask: a picture of another size than the input is refused, not resized quietly (llm.paint resizes, and says so)", outcome == "refused", outcome)
 
 optical = [s.image(data.OPTICAL) for s in data.load_samples()]
-missed = [int((~extract_water_mask(o, overlay(o, np.ones(o.size[::-1], bool), "magenta"), color="magenta")).sum()) for o in optical]
+missed = [int((~extract_water_mask(o, overlay(o, np.ones(o.size[::-1], bool), "magenta"), "magenta", READER["magenta"])).sum()) for o in optical]
 check(f"mask: magenta overlay read back on every pixel of the {len(optical)} optical pictures", sum(missed) == 0, f"{sum(missed)} pixels missed")
 
 # Paint the way Gemini does on the gray SAR pictures, sent back as a JPEG: a blend of the gray and a fixed blue, fitted to its replies
@@ -157,11 +159,20 @@ for name, alpha, blue in (("blue, 211 -> (114, 153, 210)", 0.5, (17, 95, 209)), 
     found, false = [], []
     for sample in data.load_samples()[::6]: # 10 test pictures, any of them
         img = sample.image("VH")
-        read = extract_water_mask(img, gemini_paint(img, disk, alpha, blue))
+        read = extract_water_mask(img, gemini_paint(img, disk, alpha, blue), "blue", READER["blue"])
         found.append(read[disk].mean())
         false.append(read[outside].mean())
     check(f"mask: Gemini-style paint ({name}), JPEG: at least 95% found, at most 0.1% read where nothing was painted",
           min(found) >= 0.95 and max(false) <= 0.001, f"found {min(found):.3f}, false {max(false):.4f}")
+
+# ---------------------------------------------------------------- one reader per model: an uncalibrated model is refused before any call
+try:
+    masks.thresholds_for("gemini-3.1-flash-lite-image", "blue")
+    outcome = "a reader"
+except ValueError as e:
+    outcome = "refused" if "calibrate_reader.py --model gemini-3.1-flash-lite-image" in str(e) else f"refused, but: {e}"
+check("reader: a model that was never calibrated has no reader (it is not scored with another model's cutoff)", outcome == "refused", outcome)
+check("reader: the calibrated model keeps the cutoff of the pilot", READER["blue"] == (10, None) and READER["magenta"] == (25, 10))
 
 # ---------------------------------------------------------------- optical prompts
 llm.rewrite = optical_prompt("sen1floods11")
@@ -249,18 +260,18 @@ saved_prompts = methods.PROMPTS["zero_shot"]
 methods.PROMPTS["zero_shot"] = [saved_prompts[0] + " Use a darker blue."]
 check("provenance: a changed prompt makes the run stale", "prompts changed" in (data.check(folder, samples[1], "VH", "zero_shot") or ""))
 methods.PROMPTS["zero_shot"] = saved_prompts
-real_thresholds = dict(masks.THRESHOLDS)
-masks.THRESHOLDS["blue"] = (masks.THRESHOLDS["blue"][0] + 1, None)
+real_thresholds = dict(masks.THRESHOLDS["fake"])
+masks.THRESHOLDS["fake"]["blue"] = (masks.THRESHOLDS["fake"]["blue"][0] + 1, None)
 check("provenance: changed mask thresholds make the run stale", "thresholds changed" in (data.check(folder, samples[1], "VH", "zero_shot") or ""))
 rows_before = data.read_rows(folder)
 reread_rows = data.reread("zero_shot", "VH", samples[1])
-fresh = [masks.score(samples[1].ground_truth("VH"), extract_water_mask(samples[1].image("VH"), Image.open(folder / f"step_{r['step']}_output.png")))["iou"]
+fresh = [masks.score(samples[1].ground_truth("VH"), extract_water_mask(samples[1].image("VH"), Image.open(folder / f"step_{r['step']}_output.png"), "blue", masks.thresholds_for("fake", "blue")))["iou"]
          for r in reread_rows]
 check("reread: the saved pictures are read again with the new reader, the run is no longer stale, the calls are kept",
       data.check(folder, samples[1], "VH", "zero_shot") is None and len(reread_rows) == len(rows_before)
       and all(abs(float(r["iou"]) - f) < 1e-3 for r, f in zip(reread_rows, fresh))
       and [r["model_version"] for r in reread_rows] == [r["model_version"] for r in rows_before])
-masks.THRESHOLDS.update(real_thresholds)
+masks.THRESHOLDS["fake"].update(real_thresholds)
 data.reread("zero_shot", "VH", samples[1]) # back to the thresholds in use
 try:
     data.reread("self_refine", "VH", samples[1])
@@ -269,7 +280,7 @@ except ValueError:
     outcome = "refused"
 check("reread: a loop method is refused (its later steps depended on the masks), it must be run again", outcome == "refused", outcome)
 # Stale for the thresholds AND a prompt: refused, and nothing written (run.json keeps the old thresholds, so it stays stale)
-masks.THRESHOLDS["blue"] = (masks.THRESHOLDS["blue"][0] + 1, None)
+masks.THRESHOLDS["fake"]["blue"] = (masks.THRESHOLDS["fake"]["blue"][0] + 1, None)
 saved_prompts = methods.PROMPTS["zero_shot"]
 methods.PROMPTS["zero_shot"] = [saved_prompts[0] + " Changed."]
 before = {name: (folder / name).read_bytes() for name in ("run.json", "scores.csv", "step_1_mask.png")}
@@ -293,7 +304,7 @@ hidden.with_suffix(".hidden").rename(hidden)
 check("reread: a missing picture stops it before anything is written, and the run stays stale",
       outcome == "stopped" and all((folder / name).read_bytes() == b for name, b in before.items())
       and "thresholds changed" in (data.check(folder, samples[1], "VH", "zero_shot") or ""), outcome)
-masks.THRESHOLDS.update(real_thresholds)
+masks.THRESHOLDS["fake"].update(real_thresholds)
 made = json.loads((folder / "run.json").read_text())
 (folder / "run.json").write_text(json.dumps({k: v for k, v in made.items() if k != "prompts"}))
 check("provenance: a run.json without the prompts is stale", "does not record the prompts" in (data.check(folder, samples[1], "VH", "zero_shot") or ""))
@@ -312,6 +323,24 @@ with open(folder / "scores.csv", "w", newline="") as f:
 results, log = quiet(analyze.load_results, "fake", "VH")
 check("analyze: a zero-shot run with fewer calls than its n is left out and named",
       samples[1] not in results["zero_shot"] and f"has 2 of its {N} calls" in log)
+
+# ---------------------------------------------------------------- a model without a calibrated reader stops before its first call
+llm.use("fake", "uncalibrated-model")
+try:
+    data.Run("zero_shot", "VH", samples[0])
+    outcome = "ran"
+except ValueError:
+    outcome = "refused"
+check("reader: a run of an uncalibrated model is refused before any call, and leaves no folder", outcome == "refused" and not (data.RUNS / "uncalibrated-model").exists(), outcome)
+real_argv, sys.argv = sys.argv, ["run.py", "zero_shot", "--provider", "fake", "--model", "uncalibrated-model", "--limit", "1"]
+try:
+    quiet(run.main)
+    outcome = "ran"
+except SystemExit as e:
+    outcome = "refused" if "no mask reader" in str(e) else f"stopped: {e}"
+sys.argv = real_argv
+llm.use("fake", "fake")
+check("reader: run.py stops with the reason before making any call (fake provider here, so a failure costs nothing)", outcome == "refused" and not (data.RUNS / "uncalibrated-model").exists(), outcome)
 
 # ---------------------------------------------------------------- a bug in our code fails the image, and is not logged as a model failure
 real_paint = llm.paint
@@ -382,8 +411,7 @@ real_note, prompts.OUTLINE_NOTE = prompts.OUTLINE_NOTE, prompts.OUTLINE_NOTE + "
 check("provenance: a changed Claude outline note does not make other models' runs stale", data.check(zero, samples[0], "VH", "zero_shot") is None)
 prompts.OUTLINE_NOTE = real_note
 check("provenance: a non-default Claude model is checked like the default one (outline note recorded and compared)",
-      "outline_note" in data.made_with("zero_shot", "VH", samples[0], "claude-sonnet-5-5")["settings"]
-      and "outline_note" not in data.made_with("zero_shot", "VH", samples[0], "gemini-3.1-flash-image")["settings"])
+      "outline_note" in data.run_settings("zero_shot", "claude-sonnet-5-5") and "outline_note" not in data.run_settings("zero_shot", "gemini-3.1-flash-image"))
 
 # ---------------------------------------------------------------- gallery builds, and rebuilding one band keeps the other
 quiet(analyze.gallery, Namespace(model="fake", band=None))
@@ -492,7 +520,7 @@ llm.send, llm.provider, llm.last_reply = real_send, real_provider, ""
 log = printed(analyze.thresholds, Namespace(model="fake", band=None))
 check("analyze: thresholds runs and writes its table", (analyze.RESULTS / "threshold_sensitivity.csv").exists())
 check("analyze: the sweep re-scores the saved pictures at the default thresholds and finds every saved score",
-      all(masks.THRESHOLDS[c] in analyze.settings(c) for c in masks.THRESHOLDS) and re.search(r"check: 0 of [1-9]\d* saved scores differ", log), log[-200:])
+      all(masks.thresholds_for("fake", c) in analyze.settings("fake", c) for c in ("blue", "magenta")) and re.search(r"check: 0 of [1-9]\d* saved scores differ", log), log[-200:])
 (data.RUNS / "some-model").mkdir() # exists only in the redirected runs folder
 listed = analyze.models_and_bands(Namespace(model=None, band=None))
 check("analyze: lists the models of the runs folder in use (data.RUNS, read when called)", ("some-model", "VH") in listed, f"{listed}")

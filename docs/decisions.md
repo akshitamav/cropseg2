@@ -727,3 +727,15 @@ Changes that were more than adding hints (behaviour the same, checked by selftes
 Not re-run: the converters (they need SNAP and the raw datasets); only type-checked and imported.
 Evidence: mypy: 726 errors before, 0 after. Three planted mistakes (a wrong argument type, a function without hints, a mask of the wrong kind) each fail the check
 Date: 2026-11-15
+
+## D-068  A second model, Nano Banana 2 Lite, run as a separate full set; one mask reader per model
+Status: DIRECTED by the user in chat (2026-11-15): "I want to have support for both nano banana 2.1 and nano banana 2 lite". Chosen when asked: separate runs per model (not mixed generator/critic roles), and the reader calibrated on Lite before any Lite score is reported (10 calls, about $0.35)
+Area: models, scoring
+Decision:
+- Model ids (Google's model pages, read 2026-11-15; not yet called): Nano Banana 2.1 = gemini-nano-banana-2.1 (the default); Nano Banana 2 Lite = gemini-3.1-flash-lite-image. Both are stable, paid tier only. Select with run.py --model; results go to runs/<model>/ and the analysis already handles several models. D-027 (one model is both critic and generator) holds within each model's own run.
+- masks.THRESHOLDS is now per model, then per paint colour. A model with no entry is refused (masks.thresholds_for, checked in run.py before any call and again when a run starts), so Lite is never scored with 2.1's cutoff. The entry is added by hand after calibrate_reader.py --model <name>. The fake model has an entry equal to 2.1's. Magenta (optical) is still set by hand and not calibrated for any model.
+- extract_water_mask takes the colour and thresholds as required arguments (no default reader). data.made_with records the model's thresholds, so a change makes only that model's runs stale. The 2.1 values are unchanged ((10, None) blue, (25, 10) magenta).
+Known differences, from Google's pages (not tested): Lite outputs 1K (1024 px) only and is "not optimized for multiple reference inputs or multi-turn sequential editing" (the oracle generator, self-refine and the critics send 2 or 3 images, so expect Lite to do worse there; report it as a result); output limit 4,096 tokens (2.1: 32,768). The price of a 1K image is the same on both ($0.0336, $0.0168 in batch); Lite is cheaper only on text.
+Cost levers looked at: the Batch API is 50% of the price for both models (turnaround up to 24 h, expires after 48 h). Fits only zero_shot and oracle_generator (independent calls). Not confirmed by the docs for these two models: batch support, image input in a batch request, the model version in each result, whether failed requests are billed, LangChain support. Not built; a 2-request smoke test per model comes first.
+Evidence: selftest.py 144 checks pass (4 new: no reader for an uncalibrated model, 2.1's cutoff unchanged, the run and run.py refuse before any call; both fail when the protection is removed); mypy --strict clean
+Date: 2026-11-15

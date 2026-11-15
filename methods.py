@@ -108,7 +108,7 @@ def tried[T](call: Callable[[], T]) -> tuple[T | None, str | None]:
 
 # Saves a step that kept the current picture
 def unchanged(run: Run, step: int, current: Image.Image, note: str, text: str | None = None) -> None:
-    run.add(step, mask=extract_water_mask(run.input, current, color=run.color), text=text, note=note)
+    run.add(step, mask=extract_water_mask(run.input, current, run.color, run.thresholds), text=text, note=note)
 
 
 def start_loop(method: str, sample: Sample, band: str, n: int) -> tuple[Run, Image.Image]:
@@ -334,7 +334,7 @@ def generator_vs_oracle_critic_with_crop_and_paste(sample: Sample, band: str, n:
     run, current = start_loop("generator_vs_oracle_critic_with_crop_and_paste", sample, band, n)
 
     def iou_of(picture: Image.Image) -> float:
-        return float(score(run.gt, extract_water_mask(run.input, picture, color=run.color))["iou"])
+        return float(score(run.gt, extract_water_mask(run.input, picture, run.color, run.thresholds))["iou"])
     best, best_iou = current, iou_of(current)
     for step in range(1, n + 1):
         words, failed = tried(lambda: ask_box_critic(run.input, current, run.gt))

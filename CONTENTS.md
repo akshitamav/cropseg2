@@ -21,7 +21,7 @@ project_ver2/
 ├── methods.py                    the eight methods (zero_shot, voting, the loops, crop and paste) and the critic's box reader
 ├── run.py                        runs one method on the test images, SAR (VH) or optical (optical_rgb)
 ├── analyze.py                    summary, paired tests, threshold sensitivity, no-model baselines, gallery. No calls
-├── selftest.py                   140 checks with the misbehaving fake model (temp folder, no calls): run after every change
+├── selftest.py                   144 checks with the misbehaving fake model (temp folder, no calls): run after every change
 │
 ├── datasets_download/
 │   ├── download_datasets.sh      Sen1Floods11 (gsutil) and S1S2-Water (Zenodo)

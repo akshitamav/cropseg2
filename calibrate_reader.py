@@ -1,6 +1,7 @@
 # Measures how much colour noise the model's JPEG replies add, on 10 pictures that are NOT among the 60 test images,
 # to set the cutoff of the SAR mask reader without looking at any test picture or score
-# To run:  python calibrate_reader.py [--provider P]      one zero-shot call per picture (10 calls), then the measurement
+# To run:  python calibrate_reader.py [--provider P] [--model M]   one zero-shot call per picture (10 calls), then the measurement
+#   Each model is calibrated on its own (its paint and its JPEG noise differ): add the cutoff it prints to masks.THRESHOLDS
 #          python calibrate_reader.py --measure-only      the measurement again on the saved replies, no calls
 #   out:   runs_calibration/<model>/<dataset>__<image>/{input.png, output.png, reply.txt}, runs_calibration/<model>/result.json
 # The pictures: each dataset's test split, >= 95% valid (as the 60), not one of the 60, random with seed 2027 (4 / 3 / 3), see draw()
@@ -95,7 +96,7 @@ def measure(folder: Path) -> None:
         near = box_mean((c >= CERTAIN).astype(float), 2 * AWAY + 1) > 0
         unpainted.append(c[~near])
         rows.append({"picture": f"{dataset}/{image_id}", "certain_paint": int((c >= CERTAIN).sum()), "unpainted": int((~near).sum()),
-                     "read_old_rule": int(extract_water_mask(before, after, thresholds=OLD_RULE).sum())})
+                     "read_old_rule": int(extract_water_mask(before, after, "blue", OLD_RULE).sum())})
     if not unpainted:
         raise SystemExit("no replies to measure")
     noise = float(np.percentile(np.concatenate(unpainted), PERCENTILE))
@@ -116,6 +117,7 @@ def measure(folder: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Measure the colour noise of the model's replies on 10 non-test pictures")
     parser.add_argument("--provider", default="gemini", choices=llm.PROVIDERS)
+    parser.add_argument("--model", help="another model of the provider than the default in llm.py, e.g. gemini-3.1-flash-lite-image")
     parser.add_argument("--measure-only", action="store_true", help="no calls, measure the saved replies again")
     args = parser.parse_args()
     test = {(s.dataset, s.image_id) for s in load_samples()}
@@ -123,7 +125,7 @@ def main() -> None:
         raise SystemExit(f"calibration pictures that are test pictures: {overlap}")
     if draw() != PICTURES:
         raise SystemExit(f"the draw (seed {SEED}) no longer gives the recorded pictures: {draw()}")
-    llm.use(args.provider)
+    llm.use(args.provider, args.model)
     folder = ROOT / "runs_calibration" / llm.model_name()
     if not args.measure_only:
         make_calls(folder)

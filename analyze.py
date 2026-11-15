@@ -20,7 +20,7 @@ import llm
 import data
 from data import (CALL_METHODS, DATASETS, DRY, OPTICAL, ROOT, VH_WINDOW_DB, Row, Sample, check, flood_of, load_samples,
                   failed_calls, planned_n, read_rows, result_row, run_dir)
-from masks import PAINT_COLOR, THRESHOLDS, Thresholds, box_mean, extract_water_mask, ground_truth_picture, overlay, score
+from masks import PAINT_COLOR, Thresholds, box_mean, extract_water_mask, ground_truth_picture, overlay, score, thresholds_for
 from methods import LOOP_METHODS, METHODS
 
 RESULTS: Path = data.RESULTS # the folder the tables go to (selftest.py points it elsewhere)
@@ -246,10 +246,10 @@ def paired(args: argparse.Namespace) -> None:
 
 # ---------------------------------------------------------------- threshold sensitivity
 
-# (bluer_by, blue_by) of one paint colour: one threshold moved at a time around the one in use (masks.THRESHOLDS), the other kept,
+# (bluer_by, blue_by) of one model and paint colour: one threshold moved at a time around the one in use (masks.THRESHOLDS), the other kept,
 # so the one in use is always in. Blue has no channel rule (blue_by None), so only bluer_by moves
-def settings(color: str) -> Sequence[Thresholds]:
-    bluer_by, blue_by = THRESHOLDS[color]
+def settings(model: str, color: str) -> Sequence[Thresholds]:
+    bluer_by, blue_by = thresholds_for(model, color)
     if blue_by is None:
         return [(bluer_by + d, None) for d in (-5, 0, 5, 10, 15)]
     return [(bluer_by + d, blue_by) for d in (-10, -5, 0, 5, 10)] + [(bluer_by, blue_by + d) for d in (-5, 5)]
@@ -259,12 +259,12 @@ def settings(color: str) -> Sequence[Thresholds]:
 # the thresholds in use on every step, so masking its last picture again at other thresholds is not what that loop would have done.
 # Report this table, do not pick thresholds from it: it is the test set
 def thresholds(args: argparse.Namespace) -> None:
-    for color in THRESHOLDS: # else the check below would compare nothing and say 0
-        if THRESHOLDS[color] not in settings(color):
-            raise SystemExit(f"the {color} sweep must include the thresholds the runs use, {THRESHOLDS[color]}")
     out: list[list[Any]] = []
     mismatches, compared = 0, 0
     for model, band in models_and_bands(args):
+        used = thresholds_for(model, PAINT_COLOR[band])
+        if used not in settings(model, PAINT_COLOR[band]): # else the check below would compare nothing and say 0
+            raise SystemExit(f"the {model} {band} sweep must include the thresholds the runs use, {used}")
         results = load_results(model, band)
         for method in CALL_METHODS:
             for sample, r in results.get(method, {}).items():
@@ -273,9 +273,9 @@ def thresholds(args: argparse.Namespace) -> None:
                 gt = sample.ground_truth(band)
                 color = PAINT_COLOR[band]
                 painted = [Image.open(folder / f"step_{row['step']}_output.png") for row in r.rows]
-                for setting in settings(color):
-                    scores = [score(gt, extract_water_mask(original, p, color=color, thresholds=setting)) for p in painted]
-                    if setting == THRESHOLDS[color]:
+                for setting in settings(model, color):
+                    scores = [score(gt, extract_water_mask(original, p, color, setting)) for p in painted]
+                    if setting == used:
                         mismatches += sum(abs(s["iou"] - float(row["iou"])) > 1e-3 for s, row in zip(scores, r.rows))
                         compared += len(scores)
                     out.append([model, band, method, sample.dataset, *setting, sample.image_id, np.mean([s["iou"] for s in scores])])
@@ -287,7 +287,7 @@ def thresholds(args: argparse.Namespace) -> None:
         table.setdefault((model, band, method, dataset, a, b), []).append(iou)
     rows = [[*k, len(v), round(float(np.mean(v)), 4)] for k, v in sorted(table.items())]
     for row in rows:
-        print("  ".join(str(v) for v in row) + ("   <= used in the runs" if tuple(row[4:6]) == THRESHOLDS[PAINT_COLOR[row[1]]] else ""))
+        print("  ".join(str(v) for v in row) + ("   <= used in the runs" if tuple(row[4:6]) == thresholds_for(row[0], PAINT_COLOR[row[1]]) else ""))
     write_csv(RESULTS / "threshold_sensitivity.csv", header, rows)
     print(f"check: {mismatches} of {compared} saved scores differ from the scores at the thresholds in use (should be 0)")
 

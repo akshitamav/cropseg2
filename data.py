@@ -22,7 +22,7 @@ import numpy as np
 from PIL import Image
 import masks
 import prompts
-from masks import NO_DATA, PAINT_COLOR, WATER, Labels, Mask, extract_water_mask, mask_image, score
+from masks import NO_DATA, PAINT_COLOR, WATER, Labels, Mask, Thresholds, extract_water_mask, mask_image, score
 
 ROOT = Path(__file__).resolve().parent # the project folder
 INPUTS = ROOT / "datasets_processing" / "datasets_converted" # <dataset>/<image>/{VH,optical_rgb,ground_truth*}.png
@@ -158,12 +158,10 @@ def current_inputs(sample: Sample, band: str) -> dict[str, str]:
     return {"input": fingerprint(sample.image(band)), "truth": fingerprint(sample.ground_truth(band)), "color": PAINT_COLOR[band]}
 
 
-# How a run is made: the model, the two mask thresholds, a fingerprint of the exact prompts (methods.prompt_fingerprint), and the
-# settings that can change THIS run's result (so changing a crop setting does not make a zero-shot run stale)
-def made_with(method: str, band: str, sample: Sample, model: str | None = None) -> dict[str, Any]:
+# The settings that can change THIS run's result (so changing a crop setting does not make a zero-shot run stale)
+def run_settings(method: str, model: str) -> dict[str, Any]:
     import llm
     import methods
-    model = model or llm.model_name()
     settings: dict[str, Any] = {}
     if method != "voting": # voting makes no call
         settings.update(max_side=llm.MAX_SIDE)
@@ -171,8 +169,17 @@ def made_with(method: str, band: str, sample: Sample, model: str | None = None) 
             settings["outline_note"] = hashlib.sha256(prompts.OUTLINE_NOTE.encode()).hexdigest()[:16]
     if "crop_and_paste" in method:
         settings.update(crop_margin=methods.CROP_MARGIN, crop_min_side=methods.MIN_SIDE, crop_send_side=methods.SEND_SIDE)
-    return {"model": model, "thresholds": list(masks.THRESHOLDS[masks.PAINT_COLOR[band]]),
-            "prompts": methods.prompt_fingerprint(method, band, sample.dataset), "settings": settings}
+    return settings
+
+
+# How a run is made: the model, the mask thresholds of that model, a fingerprint of the exact prompts (methods.prompt_fingerprint),
+# and its settings
+def made_with(method: str, band: str, sample: Sample, model: str | None = None) -> dict[str, Any]:
+    import llm
+    import methods
+    model = model or llm.model_name()
+    return {"model": model, "thresholds": list(masks.thresholds_for(model, masks.PAINT_COLOR[band])),
+            "prompts": methods.prompt_fingerprint(method, band, sample.dataset), "settings": run_settings(method, model)}
 
 
 # Versions of the packages a run used: recorded in run.json for the paper, not compared (an upgrade alone does not make a run stale)
@@ -223,9 +230,10 @@ def check(folder: Path, sample: Sample, band: str, method: str, model: str | Non
 
 
 # The mask of one step (read from the model's picture, or given) and its scores, rounded as saved in scores.csv
-def measured(input_picture: Image.Image, gt: Labels, color: str, painted: Image.Image | None = None, mask: Mask | None = None) -> tuple[Mask, Row]:
+def measured(input_picture: Image.Image, gt: Labels, color: str, thresholds: Thresholds, painted: Image.Image | None = None,
+             mask: Mask | None = None) -> tuple[Mask, Row]:
     if painted is not None:
-        mask = extract_water_mask(input_picture, painted, color=color)
+        mask = extract_water_mask(input_picture, painted, color, thresholds)
     assert mask is not None, "measured needs the model's picture or a mask"
     return mask, {k: round(v, 4) if isinstance(v, float) else v for k, v in score(gt, mask).items()}
 
@@ -252,12 +260,14 @@ def reread(method: str, band: str, sample: Sample, model: str | None = None) -> 
     if problem := check(folder, sample, band, method, model, ignore=("thresholds",)):
         raise StaleRun(f"cannot be read again, it is stale for another reason: {problem}")
     # Everything is read and scored first: a missing or broken picture stops it before anything is written
+    import llm
     picture, gt, color = sample.image(band), sample.ground_truth(band), PAINT_COLOR[band]
+    thresholds = masks.thresholds_for(model or llm.model_name(), color)
     masks_now = []
     for row in rows:
         painted = Image.open(folder / f"step_{row['step']}_output.png")
         painted.load()
-        mask, scores = measured(picture, gt, color, painted)
+        mask, scores = measured(picture, gt, color, thresholds, painted)
         masks_now.append(mask)
         row.pop("shift_px", None) # a column of older code (a shift estimate), no longer made
         row.update(scores)
@@ -276,8 +286,10 @@ def reread(method: str, band: str, sample: Sample, model: str | None = None) -> 
 #   depends: what else the run is made from (start, votes), kept in run.json for check()
 class Run:
     def __init__(self, method: str, band: str, sample: Sample, resume: bool = False, depends: dict[str, Any] | None = None) -> None:
+        import llm
         self.dir = run_dir(method, band, sample)
         self.input, self.gt, self.color = sample.image(band), sample.ground_truth(band), PAINT_COLOR[band]
+        self.thresholds = masks.thresholds_for(llm.model_name(), self.color) # this model's reader, or stop before the first call
         self.rows = read_rows(self.dir) if resume else []
         if self.rows and (problem := check(self.dir, sample, band, method)):
             raise StaleRun(f"the saved steps cannot be continued: {problem}. Run again with --redo")
@@ -295,7 +307,7 @@ class Run:
         import llm
         if painted is not None:
             painted.save(self.dir / f"step_{step}_output.png")
-        mask, scores = measured(self.input, self.gt, self.color, painted, mask)
+        mask, scores = measured(self.input, self.gt, self.color, self.thresholds, painted, mask)
         mask_image(mask).save(self.dir / f"step_{step}_mask.png")
         if text is not None:
             (self.dir / f"step_{step}_critique.txt").write_text(text)

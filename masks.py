@@ -27,13 +27,25 @@ PAINT_COLOR: dict[str, str] = {"VH": "blue", "optical_rgb": "magenta"}
 # Blue (the gray SAR pictures): any colour in the reply is paint, dark or bright. Gemini paints by lowering red and green and
 #   leaving blue about the same, so the channel rule missed its paint (pilot 2026-11-13: 76 of ~5,000 painted pixels on one reply).
 #   bluer_by = 10 from calibrate_reader.py: JPEG colour noise on 10 replies outside the test set is 5 (99.9th percentile)
-# Magenta (optical): set by hand on blue before any run, not yet calibrated
-# analyze.py thresholds shows how much the scores move with them; both are kept in every run.json, so a change makes old runs stale
-THRESHOLDS: dict[str, Thresholds] = {"blue": (10, None), "magenta": (25, 10)} # (bluer_by, blue_by)
+# Magenta (optical): set by hand on blue before any run, not yet calibrated for any model
+# One reader per MODEL: each model paints its own blue and adds its own JPEG noise, so the cutoff of one model is not used for another.
+#   A model is added here only after calibrate_reader.py --model <name> measured it (the number printed there is the blue bluer_by)
+# analyze.py thresholds shows how much the scores move with them; they are kept in every run.json, so a change makes old runs stale
+THRESHOLDS: dict[str, dict[str, Thresholds]] = { # model => paint colour => (bluer_by, blue_by)
+    "gemini-nano-banana-2.1": {"blue": (10, None), "magenta": (25, 10)},
+    "fake": {"blue": (10, None), "magenta": (25, 10)}, # paints with overlay() below, which is read back at 10
+}
 
 
-def extract_water_mask(original: Image.Image, painted: Image.Image, color: str = "blue", thresholds: Thresholds | None = None) -> Mask:
-    bluer_by, blue_by = thresholds or THRESHOLDS[color]
+# The reader of a model and paint colour. Stops for a model that was not calibrated, so its scores are never made with another model's cutoff
+def thresholds_for(model: str, color: str) -> Thresholds:
+    if model not in THRESHOLDS:
+        raise ValueError(f"no mask reader for {model}: run calibrate_reader.py --model {model} on non-test pictures, then add its cutoff to masks.THRESHOLDS")
+    return THRESHOLDS[model][color]
+
+
+def extract_water_mask(original: Image.Image, painted: Image.Image, color: str, thresholds: Thresholds) -> Mask:
+    bluer_by, blue_by = thresholds
     assert painted.size == original.size, f"picture {painted.size} and input {original.size} differ: llm.paint resizes, and says so"
     before = np.asarray(original.convert("RGB"), dtype=np.int16) # int16 so differences can be negative
     after = np.asarray(painted.convert("RGB"), dtype=np.int16)
