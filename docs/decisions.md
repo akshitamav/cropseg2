@@ -739,3 +739,11 @@ Known differences, from Google's pages (not tested): Lite outputs 1K (1024 px) o
 Cost levers looked at: the Batch API is 50% of the price for both models (turnaround up to 24 h, expires after 48 h). Fits only zero_shot and oracle_generator (independent calls). Not confirmed by the docs for these two models: batch support, image input in a batch request, the model version in each result, whether failed requests are billed, LangChain support. Not built; a 2-request smoke test per model comes first.
 Evidence: selftest.py 144 checks pass (4 new: no reader for an uncalibrated model, 2.1's cutoff unchanged, the run and run.py refuse before any call; both fail when the protection is removed); mypy --strict clean
 Date: 2026-11-15
+
+## D-068 update (2026-11-15): Lite calibrated, reader added
+Status: DIRECTED by the user in chat (the 10 calls were approved)
+Result: calibrate_reader.py --model gemini-3.1-flash-lite-image, 10 calls on the same 10 non-test pictures and the same rule as for 2.1 (noise = 99.9th percentile of "bluer" on unpainted pixels, cutoff = noise rounded up to a multiple of 5, at least 10). All 10 replies came back (JPEG, RGB, 1024 x 1024, like 2.1). Noise 9.0 (2.1: 5.0), cutoff 10 (2.1: 10). The same cutoff with a thinner margin: JPEG colour noise on Lite is higher, so expect a few stray pixels read as water on Lite (about 0.1% of unpainted pixels are above 9).
+The old rule (25, 10) reads 22 to 153,435 pixels where paint is certain on 11,000 to 258,000 (it misses most of Lite's paint, as it did for 2.1), the cutoff 10 reads 3 to 15% more than the certain paint (the edges). Checked by eye on 3 pictures: the masks follow the paint.
+Added to masks.THRESHOLDS: gemini-3.1-flash-lite-image blue (10, None), magenta (25, 10) (magenta not calibrated, as for 2.1). selftest.py checks each model's blue cutoff against its runs_calibration/<model>/result.json.
+Cost: 10 calls, about $0.34 (price per image from Google's pages, not from a bill: check the bill).
+Evidence: runs_calibration/gemini-3.1-flash-lite-image/result.json; selftest.py 145 checks

@@ -1,0 +1,86 @@
+{
+ "rule": {
+  "certain": 15,
+  "away_px": 10,
+  "percentile": 99.9
+ },
+ "noise": 9.0,
+ "cutoff": 10,
+ "old_rule": [
+  25,
+  10
+ ],
+ "replies": 10,
+ "pictures": [
+  {
+   "picture": "sen1floods11/India_79637_S1Hand",
+   "certain_paint": 11023,
+   "unpainted": 238089,
+   "read_old_rule": 279,
+   "read_with_cutoff": 11451
+  },
+  {
+   "picture": "sen1floods11/USA_66511_S1Hand",
+   "certain_paint": 24875,
+   "unpainted": 209992,
+   "read_old_rule": 50,
+   "read_with_cutoff": 25856
+  },
+  {
+   "picture": "sen1floods11/India_747992_S1Hand",
+   "certain_paint": 59589,
+   "unpainted": 183334,
+   "read_old_rule": 7682,
+   "read_with_cutoff": 61385
+  },
+  {
+   "picture": "sen1floods11/Ghana_1078550_S1Hand",
+   "certain_paint": 46554,
+   "unpainted": 202116,
+   "read_old_rule": 156,
+   "read_with_cutoff": 49673
+  },
+  {
+   "picture": "s1s2_water/s1s2_82_y4096_x7680",
+   "certain_paint": 42481,
+   "unpainted": 196593,
+   "read_old_rule": 22,
+   "read_with_cutoff": 43158
+  },
+  {
+   "picture": "s1s2_water/s1s2_53_y2560_x9216",
+   "certain_paint": 146365,
+   "unpainted": 92671,
+   "read_old_rule": 2661,
+   "read_with_cutoff": 148765
+  },
+  {
+   "picture": "s1s2_water/s1s2_57_y9216_x8704",
+   "certain_paint": 257965,
+   "unpainted": 0,
+   "read_old_rule": 153435,
+   "read_with_cutoff": 261865
+  },
+  {
+   "picture": "geoid_flood/geoid_EMSR861-15-35_y512_x512",
+   "certain_paint": 33889,
+   "unpainted": 201850,
+   "read_old_rule": 132,
+   "read_with_cutoff": 34510
+  },
+  {
+   "picture": "geoid_flood/geoid_EMSR864-3-13_y512_x0",
+   "certain_paint": 60558,
+   "unpainted": 168093,
+   "read_old_rule": 31740,
+   "read_with_cutoff": 70634
+  },
+  {
+   "picture": "geoid_flood/geoid_EMSR861-15-28_y0_x512",
+   "certain_paint": 162066,
+   "unpainted": 84997,
+   "read_old_rule": 1222,
+   "read_with_cutoff": 164670
+  }
+ ]
+}

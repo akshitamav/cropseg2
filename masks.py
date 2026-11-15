@@ -32,7 +32,8 @@ PAINT_COLOR: dict[str, str] = {"VH": "blue", "optical_rgb": "magenta"}
 #   A model is added here only after calibrate_reader.py --model <name> measured it (the number printed there is the blue bluer_by)
 # analyze.py thresholds shows how much the scores move with them; they are kept in every run.json, so a change makes old runs stale
 THRESHOLDS: dict[str, dict[str, Thresholds]] = { # model => paint colour => (bluer_by, blue_by)
-    "gemini-nano-banana-2.1": {"blue": (10, None), "magenta": (25, 10)},
+    "gemini-nano-banana-2.1": {"blue": (10, None), "magenta": (25, 10)}, # noise 5.0, cutoff 10 (runs_calibration/<model>/result.json)
+    "gemini-3.1-flash-lite-image": {"blue": (10, None), "magenta": (25, 10)}, # noise 9.0, cutoff 10: the same value, a thinner margin
     "fake": {"blue": (10, None), "magenta": (25, 10)}, # paints with overlay() below, which is read back at 10
 }
 

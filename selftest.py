@@ -167,12 +167,15 @@ for name, alpha, blue in (("blue, 211 -> (114, 153, 210)", 0.5, (17, 95, 209)), 
 
 # ---------------------------------------------------------------- one reader per model: an uncalibrated model is refused before any call
 try:
-    masks.thresholds_for("gemini-3.1-flash-lite-image", "blue")
+    masks.thresholds_for("gemini-3.1-flash-image", "blue")
     outcome = "a reader"
 except ValueError as e:
-    outcome = "refused" if "calibrate_reader.py --model gemini-3.1-flash-lite-image" in str(e) else f"refused, but: {e}"
+    outcome = "refused" if "calibrate_reader.py --model gemini-3.1-flash-image" in str(e) else f"refused, but: {e}"
 check("reader: a model that was never calibrated has no reader (it is not scored with another model's cutoff)", outcome == "refused", outcome)
 check("reader: the calibrated model keeps the cutoff of the pilot", READER["blue"] == (10, None) and READER["magenta"] == (25, 10))
+calibrated = {m: json.loads((data.ROOT / "runs_calibration" / m / "result.json").read_text())["cutoff"] for m in masks.THRESHOLDS if m != "fake"}
+check("reader: every model's blue cutoff is the one calibrate_reader.py measured for it (runs_calibration/<model>/result.json)",
+      all(masks.THRESHOLDS[m]["blue"] == (cutoff, None) for m, cutoff in calibrated.items()), f"{calibrated}")
 
 # ---------------------------------------------------------------- optical prompts
 llm.rewrite = optical_prompt("sen1floods11")
