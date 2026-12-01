@@ -1,0 +1,2 @@
+model_version black-forest-labs/flux-3-image
+reply PNG RGB 768x768

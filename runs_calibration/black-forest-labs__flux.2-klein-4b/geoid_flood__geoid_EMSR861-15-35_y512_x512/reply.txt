@@ -1,0 +1,2 @@
+model_version black-forest-labs/flux.2-klein-4b
+reply PNG RGB 1024x1024
