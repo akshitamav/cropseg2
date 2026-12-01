@@ -34,6 +34,8 @@ PAINT_COLOR: dict[str, str] = {"VH": "blue", "optical_rgb": "magenta"}
 THRESHOLDS: dict[str, dict[str, Thresholds]] = { # model => paint colour => (bluer_by, blue_by)
     "gemini-nano-banana-2.1": {"blue": (10, None), "magenta": (25, 10)}, # noise 5.0, cutoff 10 (runs_calibration/<model>/result.json)
     "gemini-3.1-flash-lite-image": {"blue": (10, None), "magenta": (25, 10)}, # noise 9.0, cutoff 10: the same value, a thinner margin
+    "black-forest-labs/flux.2-klein-4b": {"blue": (15, None), "magenta": (25, 10)}, # noise 13.0, cutoff 15 (2026-11-30); magenta hand-set
+    "black-forest-labs/flux-3-image": {"blue": (10, None), "magenta": (25, 10)}, # noise 1.0, cutoff 10 (2026-12-01, 10 replies, 768 px)
     "fake": {"blue": (10, None), "magenta": (25, 10)}, # paints with overlay() below, which is read back at 10
 }
 
@@ -41,7 +43,11 @@ THRESHOLDS: dict[str, dict[str, Thresholds]] = { # model => paint colour => (blu
 # The reader of a model and paint colour. Stops for a model that was not calibrated, so its scores are never made with another model's cutoff
 def thresholds_for(model: str, color: str) -> Thresholds:
     if model not in THRESHOLDS:
-        raise ValueError(f"no mask reader for {model}: run calibrate_reader.py --model {model} on non-test pictures, then add its cutoff to masks.THRESHOLDS")
+        raise ValueError(f"no mask reader for {model}: run calibrate_reader.py --model {model} (add --provider for a non-Gemini model) "
+                         f"on non-test pictures, then add its cutoff to masks.THRESHOLDS")
+    if color not in THRESHOLDS[model]:
+        raise ValueError(f"{model} has no {color} reader in masks.THRESHOLDS: calibrate_reader.py measures blue; add the "
+                         f"{color} entry by hand (magenta is not calibrated for any model)")
     return THRESHOLDS[model][color]
 
 

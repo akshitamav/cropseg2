@@ -48,6 +48,9 @@ DRY = 0.001 # an image with less water than this share of its pixels counts as "
 
 # Methods whose steps are independent calls of the same prompt: their result is the mean over the calls
 CALL_METHODS: tuple[str, ...] = ("zero_shot", "oracle_generator")
+# Methods whose result depends on the text model (the critic): their run folder names it too
+CRITIC_METHODS: tuple[str, ...] = ("generator_vs_critic", "generator_vs_critic_with_crop_and_paste",
+                                   "generator_vs_oracle_critic", "generator_vs_oracle_critic_with_crop_and_paste")
 
 
 # False for the S1S2-Water whole images whose S1 file is not Int16 (images 31 and 59 are uint16, only 31 is a test image)
@@ -129,10 +132,28 @@ def fingerprint(picture: Image.Image | np.ndarray[Any, Any]) -> str:
     return hashlib.sha256(str(pixels.shape).encode() + pixels.tobytes()).hexdigest()[:16]
 
 
-def run_dir(method: str, band: str, sample: Sample, model: str | None = None) -> Path:
+# The run folder's model name. A run whose result depends on the critic names both models, so two critics of one generator
+# never overwrite each other; zero_shot, voting, self_refine and oracle_generator name only the generator (a second critic
+# reuses their paid calls). "/" in an OpenRouter model name becomes "__" (llm.model_folder)
+def run_label(method: str, generator: str | None = None, critic: str | None = None) -> str:
     import llm
+    generator = generator or llm.model_name()
+    label = llm.model_folder(generator)
+    if method not in CRITIC_METHODS:
+        return label
+    critic = critic or llm.critic_name()
+    return label if critic == generator else f"{label}@{llm.model_folder(critic)}"
+
+
+# The model folder a method's run is in, given a run label ("generator" or "generator@critic"). Analysis takes one label
+# (a critic run) and reads its generator-only methods from the generator's folder, so zero_shot and the loops are compared
+def method_label(label: str, method: str) -> str:
+    return label if method in CRITIC_METHODS or "@" not in label else label.split("@", 1)[0]
+
+
+def run_dir(method: str, band: str, sample: Sample, model: str | None = None) -> Path:
     folder = method if band == "VH" else f"{method}_{band}"
-    return RUNS / (model or llm.model_name()) / folder / sample.dataset / sample.image_id
+    return RUNS / (model or run_label(method)) / folder / sample.dataset / sample.image_id
 
 
 # Rows of a scores.csv, empty if there is none
@@ -159,14 +180,16 @@ def current_inputs(sample: Sample, band: str) -> dict[str, str]:
 
 
 # The settings that can change THIS run's result (so changing a crop setting does not make a zero-shot run stale)
-def run_settings(method: str, model: str) -> dict[str, Any]:
+def run_settings(method: str, generator: str) -> dict[str, Any]:
     import llm
     import methods
     settings: dict[str, Any] = {}
     if method != "voting": # voting makes no call
         settings.update(max_side=llm.MAX_SIDE)
-        if model.startswith("claude-"): # only Claude answers with outlines (any Claude model, not only the default)
+        if generator.startswith("claude-"): # only Claude answers with outlines (any Claude model, not only the default)
             settings["outline_note"] = hashlib.sha256(prompts.OUTLINE_NOTE.encode()).hexdigest()[:16]
+        if resolution := llm.OPENROUTER_RESOLUTIONS.get(generator): # an output setting that can change the picture
+            settings["resolution"] = resolution
     if "crop_and_paste" in method:
         settings.update(crop_margin=methods.CROP_MARGIN, crop_min_side=methods.MIN_SIDE, crop_send_side=methods.SEND_SIDE)
     return settings
@@ -174,18 +197,23 @@ def run_settings(method: str, model: str) -> dict[str, Any]:
 
 # How a run is made: the model, the mask thresholds of that model, a fingerprint of the exact prompts (methods.prompt_fingerprint),
 # and its settings
-def made_with(method: str, band: str, sample: Sample, model: str | None = None) -> dict[str, Any]:
+def made_with(method: str, band: str, sample: Sample, generator: str | None = None,
+              critic: str | None = None) -> dict[str, Any]:
     import llm
     import methods
-    model = model or llm.model_name()
-    return {"model": model, "thresholds": list(masks.thresholds_for(model, masks.PAINT_COLOR[band])),
-            "prompts": methods.prompt_fingerprint(method, band, sample.dataset), "settings": run_settings(method, model)}
+    generator = generator or llm.model_name()
+    critic = critic or llm.critic_name()
+    if method not in CRITIC_METHODS: # these make no text call: a second critic must reuse their paid calls
+        critic = generator
+    return {"model": run_label(method, generator, critic), "generator": generator, "critic": critic,
+            "thresholds": list(masks.thresholds_for(generator, masks.PAINT_COLOR[band])),
+            "prompts": methods.prompt_fingerprint(method, band, sample.dataset), "settings": run_settings(method, generator)}
 
 
 # Versions of the packages a run used: recorded in run.json for the paper, not compared (an upgrade alone does not make a run stale)
 def library_versions() -> dict[str, str | None]:
     from importlib.metadata import PackageNotFoundError, version
-    names = ["numpy", "pillow", "langchain-core", "langchain-google-genai", "langchain-openai", "langchain-anthropic"]
+    names = ["numpy", "pillow", "httpx", "langchain-core", "langchain-google-genai", "langchain-openai", "langchain-anthropic"]
     found: dict[str, str | None] = {}
     for name in names:
         try:
@@ -215,16 +243,23 @@ def check(folder: Path, sample: Sample, band: str, method: str, model: str | Non
     made = json.loads(path.read_text())
     if "n" not in made: # every method records it (calls, cycles, or the number of votes)
         return "its run.json does not record n (made by older code)"
-    for key, now in {**current_inputs(sample, band), **made_with(method, band, sample, model)}.items():
-        if key in ignore:
+    label = model or run_label(method)
+    if made.get("model") != label:
+        return "its model changed since the run"
+    # what the run was made with: both roles as recorded, so a saved run of another model is checked with that model's settings
+    generator = str(made.get("generator") or made.get("model") or label)
+    critic = str(made.get("critic") or generator)
+    for key, now in {**current_inputs(sample, band), **made_with(method, band, sample, generator, critic)}.items():
+        if key in ignore or (key == "critic" and method not in CRITIC_METHODS):
             continue
         if key not in made:
             return f"its run.json does not record the {key} (made by older code)"
         if made[key] != now:
             return f"its {key} changed since the run"
-    if "start" in made and made["start"] != zero_shot_start(band, sample, model):
+    start_label = run_label("zero_shot", generator, critic) # zero-shot never depends on the critic
+    if "start" in made and made["start"] != zero_shot_start(band, sample, start_label):
         return "zero-shot call 1, its start, changed since the run"
-    if "votes" in made and made["votes"] != zero_shot_votes(band, sample, model):
+    if "votes" in made and made["votes"] != zero_shot_votes(band, sample, start_label):
         return "the zero-shot calls it counts changed since the run"
     return None
 
@@ -261,8 +296,11 @@ def reread(method: str, band: str, sample: Sample, model: str | None = None) -> 
         raise StaleRun(f"cannot be read again, it is stale for another reason: {problem}")
     # Everything is read and scored first: a missing or broken picture stops it before anything is written
     import llm
+    made = json.loads((folder / "run.json").read_text())
+    generator = str(made.get("generator") or made.get("model") or model or llm.model_name())
+    critic = str(made.get("critic") or generator)
     picture, gt, color = sample.image(band), sample.ground_truth(band), PAINT_COLOR[band]
-    thresholds = masks.thresholds_for(model or llm.model_name(), color)
+    thresholds = masks.thresholds_for(generator, color)
     masks_now = []
     for row in rows:
         painted = Image.open(folder / f"step_{row['step']}_output.png")
@@ -277,7 +315,7 @@ def reread(method: str, band: str, sample: Sample, model: str | None = None) -> 
     # run.json last: until it records the new thresholds the run counts as stale, so a stop in between is never mixed in unnoticed
     path = folder / "run.json"
     made = json.loads(path.read_text())
-    path.write_text(json.dumps({**made, "thresholds": made_with(method, band, sample, model)["thresholds"]}, indent=1))
+    path.write_text(json.dumps({**made, "thresholds": made_with(method, band, sample, generator, critic)["thresholds"]}, indent=1))
     return rows
 
 

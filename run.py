@@ -25,7 +25,7 @@ def run_all(method: str, samples: list[Sample], band: str, n: int, redo: bool = 
     failed, down_in_a_row = [], 0
     for i, sample in enumerate(samples, 1):
         llm.fails_in_a_row = 0 # the failed-call limit counts within one image
-        print(f"[{i}/{len(samples)}] {llm.model_name()} {method} {band}  {sample.dataset}/{sample.image_id}", flush=True)
+        print(f"[{i}/{len(samples)}] {llm.roles()} {method} {band}  {sample.dataset}/{sample.image_id}", flush=True)
         if band == OPTICAL:
             llm.rewrite = optical_prompt(sample.dataset)
         else:
@@ -84,7 +84,10 @@ def main() -> None:
     parser.add_argument("method", choices=METHODS)
     parser.add_argument("--band", default="VH", choices=BANDS, help="VH = the SAR picture, optical_rgb = the Sentinel-2 picture")
     parser.add_argument("--provider", default="gemini", choices=llm.PROVIDERS, help="fake = no calls, no cost, for testing")
-    parser.add_argument("--model", help="another model of the provider than the default in llm.py")
+    parser.add_argument("--model", help="the image model (paints); default: the provider's default in llm.py. OpenRouter: "
+                        "black-forest-labs/flux.2-klein-4b")
+    parser.add_argument("--critic-model", help="the text model (critics); default: the image model, except OpenRouter: "
+                        "deepseek/deepseek-v4.1-flash-1017")
     parser.add_argument("--n", type=int, default=5, help="calls (zero_shot, oracle_generator) or cycles (loop methods)")
     parser.add_argument("--dataset", choices=DATASETS)
     parser.add_argument("--image", help="one image name from selected_test.csv")
@@ -94,7 +97,7 @@ def main() -> None:
     parser.add_argument("--redo", action="store_true", help="make again the runs that are stale or of another --n (never a finished, "
                         "up-to-date one). zero_shot: the methods built on it then become stale")
     args = parser.parse_args()
-    llm.use(args.provider, args.model)
+    llm.use(args.provider, args.model, args.critic_model)
     try: # before any call is paid for: a model whose paint was never measured is not scored with another model's cutoff
         thresholds_for(llm.model_name(), PAINT_COLOR[args.band])
     except ValueError as e:

@@ -757,3 +757,70 @@ Effect on saved runs: the prompt fingerprints of zero_shot, self_refine, both cr
 Open: the reader calibration (D-064, D-068) used replies to the OLD zero-shot prompt. A prompt without the hint may change how a model paints (colour, strength), so the cutoff of 10 (noise 5.0 on 2.1, 9.0 on Lite) was measured on replies that no run will now produce. Calibrate again with the new prompt before the full run: 20 calls, about $0.70. Not done.
 Evidence: selftest.py 147 checks pass; the new checks fail when a hint is put back in the zero-shot or crop prompt or in an optical swap
 Date: 2026-11-15
+
+## D-071  OpenRouter: FLUX.2 Klein paints, DeepSeek writes the critiques
+Status: DIRECTED by the user in chat (2026-11-30): use OpenRouter, FLUX.2 Klein instead of Nano Banana, and DeepSeek instead of Gemini for the generator and critics. DeepSeek has no image output, so the roles are split: FLUX.2 Klein is the generator, DeepSeek is the text model (the critics)
+Area: methods, models, evaluation
+Decision:
+- New provider `openrouter`, two models at once: `--model` (image role, default `black-forest-labs/flux.2-klein-4b`) and `--critic-model` (text role, default `deepseek/deepseek-v4.1-flash-1017`). The other providers keep one model for both roles unless `--critic-model` is given.
+- Images go to `POST https://openrouter.ai/api/v1/images` with `input_references` (the input picture, or the input and the true mask for the oracle generator), `output_format: png`, `response_format: b64_json` and the allowed `aspect_ratio` closest to the picture. Text goes to `POST https://openrouter.ai/api/v1/chat/completions`, with the pictures as `image_url` data URLs before the prompt. DeepSeek V4.1 Flash accepts image input (checked in OpenRouter's model catalog, 2026-11-30), so the critics see what Gemini saw.
+- The key is `OPENROUTER_API_KEY` in `.env`. A missing key is a configuration crash, not a failed model call. HTTP 402 stops the run as out of credits; 429 is waited out with the existing `RATE_WAITS`; every other HTTP error is a failed model call (`CallFailed`).
+- One mask reader per image model, as before: FLUX.2 Klein gets no entry in `masks.THRESHOLDS` until `calibrate_reader.py --provider openrouter --model black-forest-labs/flux.2-klein-4b` has measured it, so `run.py` refuses before any call. The magenta (optical) reader remains hand-set, as for every model.
+- Run folders: `runs/<generator>/` for zero_shot, voting, self_refine and oracle_generator; `runs/<generator>@<critic>/` for the four methods with a critic, "/" written as "__". `run.json` records both model names, so a second critic reuses the first one's paid zero-shot calls and two critics never overwrite each other. `check` reads both names back from every saved run.
+Why: The user wants to compare FLUX.2 Klein with Nano Banana on the same images, and DeepSeek's text model as the critic. Splitting the roles is required because an OpenRouter image model cannot write critiques and DeepSeek cannot paint.
+Alternatives considered: one OpenRouter model for both roles (impossible with these two); keeping one model per provider and only adding a provider name (cannot express FLUX + DeepSeek).
+Evidence: OpenRouter Images API docs and model catalog (`/api/v1/images/models`, `black-forest-labs/flux.2-klein-4b`: input text+image, up to 4 references, aspect_ratio, output_format png, $0.014/MP); `deepseek/deepseek-v4.1-flash-1017` page (input text+image, chat completions); llm.py `openrouter_*`, `use`, `roles`; data.py `run_label`, `made_with`, `check`; run.py `--critic-model`; calibrate_reader.py; selftest.py OpenRouter checks
+Date: 2026-11-30
+Open: no full run yet. FLUX.2 Klein is an image editor, not a segmentation model, so how well it preserves the input is the experiment, not an assumption. The 1 MP output is resized to the input's 512 px and the program prints that (D-066).
+
+## D-071 update (2026-11-30): calibration and first live calls
+Status: PROPOSED (measured)
+- Key added to `.env` (not versioned). 15 calls, $0.18: the 10 calibration pictures, 2 prompt diagnostics, 3 smoke calls.
+- Calibration: noise 13.0 -> cutoff 15 (rule unchanged; thin margin, 0.1% of unpainted pixels are above 13). Added `masks.THRESHOLDS["black-forest-labs/flux.2-klein-4b"] = {"blue": (15, None), "magenta": (25, 10)}`; result in `runs_calibration/black-forest-labs__flux.2-klein-4b/result.json`. All 10 replies were PNG RGB 1024x1024, resized to 512.
+- Finding: FLUX.2 Klein 4B re-renders and colourises the whole scene instead of painting blue onto the input. On the 10 calibration pictures the cutoff-15 mask covers 13-100% of the image where the labels have 0-45% water (India_747992: mask 99.9%, label 44.8%; dry pictures 13-31% vs 0-0.5%). A stricter "keep the image unchanged" prompt made it worse (85.7% and 100% blue on two pictures), so the common generator prompts stay unchanged. The reader still reads blue; the large masks are the model's over-painting, not a reader failure. FLUX scores are a model result, not a like-for-like overlay.
+- Smoke (temp runs folder, deleted): Sen1Floods11/Mekong_45934_S1Hand, n=1. zero_shot IoU 0.001; generator_vs_critic step 0 0.001, step 1 0.001 after a readable, spatial DeepSeek critique. The run folders, `run.json` generator/critic/thresholds and the critique file were all correct.
+- Analysis: `--model <generator>@<critic>` reads the critic methods from that folder and the generator-only methods (`zero_shot`, `voting`, `self_refine`, `oracle_generator`) from `<generator>`, so the loops are paired with zero_shot. A generator-only label covered by a critic label is not listed twice.
+- Not run: the 60-image set. The calibration cutoff has a thin margin, and FLUX's re-rendering means its masks measure its own colourised water, not an overlay on the input.
+Evidence: `runs_calibration/black-forest-labs__flux.2-klein-4b/result.json`; OpenRouter key usage $0.18; selftest 163 checks pass
+Date: 2026-11-30
+
+## D-071 first SAR run (2026-12-01): FLUX.2 Klein + DeepSeek critic, 60 images
+Status: PROPOSED (measured; budget stopped the last method)
+- Completed on all 60 images, 0 failed calls: `zero_shot` (300 calls), `voting` (free), `self_refine` (300), `generator_vs_critic` (300 + DeepSeek text), `generator_vs_critic_with_crop_and_paste` (300 + text; 5 of 300 steps changed nothing, 0 refused).
+- Mean IoU / pooled IoU, Sen1Floods11 / S1S2-Water / GEOID-Flood:
+  - zero_shot: 0.126/0.213, 0.132/0.267, 0.110/0.111
+  - voting: 0.111/0.189, 0.151/0.321, 0.116/0.114. Paired vs zero-shot +0.004 (95% by flood -0.006..+0.015)
+  - self_refine: 0.099/0.158, 0.119/0.257, 0.075/0.082. Paired -0.025 (-0.044..-0.007), sign p=0.049: worse
+  - generator_vs_critic: 0.117/0.134, 0.156/0.225, 0.096/0.084. Paired +0.000 (-0.018..+0.021)
+  - generator_vs_critic_with_crop_and_paste: 0.151/0.211, 0.167/0.242, 0.089/0.090. Paired +0.013 (-0.003..+0.034), sign p=0.272; per dataset +0.024 / +0.035 / -0.021
+- The crop-and-paste run is the only method with a positive point estimate on two datasets, but not significant. Per image it clearly repairs whole-image damage: Pakistan_849790 0.516 -> 0.631, India_399883 0.319 -> 0.375, Spain_7387658 0.358 -> 0.423, while the plain critic loop fell to 0.304 / 0.098 / 0.197 on the same images. The pasted 512 px re-rendered crops leave visible square seams (D-066 pastes the whole crop).
+- `oracle_generator` stopped at 49 of 60 finished, 2 partial (2 and 3 of 5 calls), 9 not started when the key's $25 weekly cap was hit (HTTP 403). Those runs are saved; it will resume after 2026-12-07 or with a raised cap. No oracle-critic method was run.
+- Budget: $25.03 of $25.00, 0 remaining. A 403 with "key limit" is now `OutOfCredits` and stops the run immediately, instead of being retried as a failed call (`llm.openrouter_json`; selftest check).
+- Visual check: the masks follow FLUX's blue regions, but FLUX over-paints on dry images (mask 13-31% where the label has <=0.5% water), so mean IoU on dry images stays near 0 and the all-water images dominate the mean. Pooled and wet remain the numbers to read.
+Evidence: `runs/black-forest-labs__flux.2-klein-4b/{zero_shot,voting,self_refine}/`, `runs/black-forest-labs__flux.2-klein-4b@deepseek__deepseek-v4.1-flash-1017/{generator_vs_critic,generator_vs_critic_with_crop_and_paste,oracle_generator}/`; `results/summary.csv`; `analyze.py paired`; OpenRouter key usage $25.03; selftest 163 checks pass
+Date: 2026-12-01
+
+## D-071 FLUX 3 Image attempt (2026-12-01): blocked by account credits
+Status: PROPOSED (attempted, not run)
+- Requested: 10 test images (first 4 Sen1Floods11, 3 S1S2-Water, 3 GEOID-Flood), only `generator_vs_critic_with_crop_and_paste`, generator `black-forest-labs/flux-3-image` ("the big one"), critic `google/gemini-4-carbon`, 2 cycles per image to fit the remaining budget.
+- Code: the Images payload is now per model. flux-3-image does not accept `output_format` (its `/endpoints` record), so that field is omitted and the reply's actual format is recorded; it accepts `resolution`, set to 768 px ($0.041 per picture, against $0.048 at 1K) and recorded in `run.json` settings. selftest 164 checks pass, mypy clean.
+- Calibration: 9 of 10 pictures returned (PNG RGB 768x768, resized to 512), then HTTP 402 "Insufficient credits" with `limit_source: openrouter_credits`. The key cap had been raised to $35 (key remaining $11.90), but the account has $25 of credits and $24.27 used: $0.73 left, and image generation is refused. One retry of the missing picture also got 402. No zero_shot, crop or Gemini Carbon call was made; there are no scores.
+- Visual on the 9 replies: FLUX 3 preserves the SAR frame and paints a localized blue overlay (India_79637 mean absolute difference 2.9/255; GEOID river 9.4), unlike FLUX 2 Klein's full re-render. Ghana is a blue-grey wash (26.8). Whether the calibrated reader separates its paint is untested.
+- To resume: add account credits at openrouter.ai/settings/credits (raising the key limit does not add credits). `calibrate_reader.py` skips the 9 saved replies, makes the missing call, then the 10-image crop run at n=2 costs about $1.4 at 768 px plus the Gemini Carbon text calls.
+Evidence: `runs_calibration/black-forest-labs__flux-3-image/` (9 replies); `/tmp/flux3_calibration_retry.log`; OpenRouter key and credits endpoints, 2026-12-01; selftest 164 checks pass
+Date: 2026-12-01
+
+## D-071 FLUX 3 update (2026-12-01): 10-image crop run after credits were added
+Status: PROPOSED (measured; small, deliberately limited run)
+- Calibration completed 10/10 after credits: one picture needed a retry after a 502. Noise 1.0 -> cutoff 10 at 768 px; `masks.THRESHOLDS["black-forest-labs/flux-3-image"] = {"blue": (10, None), "magenta": (25, 10)}`.
+- Run: first 4 Sen1Floods11, 3 S1S2-Water, 3 GEOID-Flood from `selected_test.csv` (deterministic, not picked by score). `zero_shot` n=1 (10 calls) as the crop start; `generator_vs_critic_with_crop_and_paste` n=2 with critic `google/gemini-4-carbon` (20 crop calls + 20 critiques). All 10 finished, 0 failed calls, 0 refused boxes, 0 no-op steps. FLUX 3 at 768 px, crop steps resized to 64-512 px.
+- Mean IoU / pooled IoU on these 10 images:
+  - best baseline (per dataset, picked on the same 10 = optimistic; overall -22 dB smoothed): 0.360 / 0.807
+  - FLUX 3 zero_shot (one call): 0.391 / 0.779
+  - FLUX 3 crop (step 2): 0.360 / 0.690; crop minus its own start -0.030
+  - FLUX 2 zero_shot on the same 10 (for context): 0.139 / 0.267
+- Per dataset, baseline / zero-shot / crop (mean IoU, pooled): Sen1 0.191/0.305, 0.235/0.282, 0.229/0.240; S1S2 0.571/0.987, 0.561/0.983, 0.542/0.858; GEOID 0.359/0.558, 0.428/0.558, 0.355/0.523.
+- One call per image for zero-shot and two cycles for crop, on 10 images: descriptive only, no interval or test. The subset is the first N, not random; its all-water S1S2 tiles inflate the mean. Crop reduced IoU on 6 of 10, raised it on 2, flat on 2.
+- Spend for this block: about $2.8 (calibration, 30 run images, 21 Gemini Carbon text calls); key remaining $8.95. No other FLUX 3 method was run.
+Evidence: `runs/black-forest-labs__flux-3-image/zero_shot/` (10), `runs/black-forest-labs__flux-3-image@google__gemini-4-carbon/generator_vs_critic_with_crop_and_paste/` (10); `runs_calibration/black-forest-labs__flux-3-image/result.json`; selftest 164 checks pass
+Date: 2026-12-01

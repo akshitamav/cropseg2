@@ -69,12 +69,13 @@ def load_results(model: str, band: str) -> dict[str, dict[Sample, Result]]:
     results: dict[str, dict[Sample, Result]] = {}
     stale: list[str] = []
     for method in METHODS:
+        label = data.method_label(model, method)
         for sample in load_samples():
-            folder = run_dir(method, band, sample, model)
+            folder = run_dir(method, band, sample, label)
             rows = read_rows(folder)
             if not rows:
                 continue
-            if problem := check(folder, sample, band, method, model) or unfinished(method, folder, rows):
+            if problem := check(folder, sample, band, method, label) or unfinished(method, folder, rows):
                 stale.append(f"{method} {sample.image_id}: {problem}")
                 continue
             results.setdefault(method, {})[sample] = Result(method, sample, rows, folder)
@@ -104,7 +105,13 @@ def mean(values: Iterable[float | None], digits: int = 3) -> str:
 def models_and_bands(args: argparse.Namespace) -> list[tuple[str, str]]:
     # all real models; the fake model's test runs only when asked for (--model fake), so they never end up in a table
     runs = data.RUNS # read now, not at import: a redirected data.RUNS (selftest.py) is followed
-    models = [args.model] if args.model else sorted(p.name for p in runs.iterdir() if p.is_dir() and p.name != "fake") if runs.exists() else []
+    if args.model:
+        models = [args.model]
+    else:
+        names = sorted(p.name for p in runs.iterdir() if p.is_dir() and p.name.split("@")[0] != "fake") if runs.exists() else []
+        # a generator-only label is covered by its critic runs (they read it too): do not list it twice
+        covered = {name.split("@", 1)[0] for name in names if "@" in name}
+        models = [name for name in names if "@" in name or name not in covered]
     return [(m, b) for m in models for b in ([args.band] if args.band else ("VH", OPTICAL))]
 
 
@@ -268,7 +275,7 @@ def thresholds(args: argparse.Namespace) -> None:
         results = load_results(model, band)
         for method in CALL_METHODS:
             for sample, r in results.get(method, {}).items():
-                folder = run_dir(method, band, sample, model)
+                folder = run_dir(method, band, sample, data.method_label(model, method))
                 original = Image.open(folder / "input.png").convert("RGB")
                 gt = sample.ground_truth(band)
                 color = PAINT_COLOR[band]
@@ -411,7 +418,7 @@ def gallery(args: argparse.Namespace) -> None:
                 step = r.rows[0]["step"] if method in CALL_METHODS else r.used[0]["step"]
                 n = len(r.rows) if method in CALL_METHODS else r.n
                 caption = CAPTIONS[method].format(n=n)
-                mask = np.asarray(Image.open(run_dir(method, band, sample, model) / f"step_{step}_mask.png")) > 127
+                mask = np.asarray(Image.open(run_dir(method, band, sample, data.method_label(model, method)) / f"step_{step}_mask.png")) > 127
                 shown = overlay(picture, mask, PAINT_COLOR[band])
                 shown.save(folder / f"{number:02d}_{method}.png")
                 panels.append((shown, f"{caption}. IoU {r.iou:.2f}"))

@@ -4,6 +4,7 @@ pillow==13.0.0
 tifffile==2026.10.15
 imagecodecs==2026.10.10 # tifffile needs it to read the compressed tifs
 python-dotenv==1.2.4
+httpx==0.28.1 # OpenRouter's two HTTP endpoints (images, chat completions)
 langchain-core==1.7.0
 langchain-google-genai==4.4.2 # Gemini
 langchain-openai==1.7.3 # ChatGPT

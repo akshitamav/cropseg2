@@ -117,7 +117,8 @@ def measure(folder: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Measure the colour noise of the model's replies on 10 non-test pictures")
     parser.add_argument("--provider", default="gemini", choices=llm.PROVIDERS)
-    parser.add_argument("--model", help="another model of the provider than the default in llm.py, e.g. gemini-3.1-flash-lite-image")
+    parser.add_argument("--model", help="the image model to calibrate, e.g. gemini-3.1-flash-lite-image or "
+                        "black-forest-labs/flux.2-klein-4b (--provider openrouter)")
     parser.add_argument("--measure-only", action="store_true", help="no calls, measure the saved replies again")
     args = parser.parse_args()
     test = {(s.dataset, s.image_id) for s in load_samples()}
@@ -126,7 +127,7 @@ def main() -> None:
     if draw() != PICTURES:
         raise SystemExit(f"the draw (seed {SEED}) no longer gives the recorded pictures: {draw()}")
     llm.use(args.provider, args.model)
-    folder = ROOT / "runs_calibration" / llm.model_name()
+    folder = ROOT / "runs_calibration" / llm.model_folder()
     if not args.measure_only:
         make_calls(folder)
     measure(folder)

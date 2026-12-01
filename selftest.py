@@ -6,6 +6,7 @@ import contextlib
 import csv
 import io
 import json
+import os
 import re
 import shutil
 import sys
@@ -85,7 +86,7 @@ for answer in ['{"polygons": [[["a","b"],["c","d"],["e","f"]]]}', '{"polygons": 
                '{"polygons": [[[1e30, 1], [40, 1], [40, 40]]]}', '{"polygons": [[[NaN, 1], [40, 1], [40, 40]]]}', '{"polygons": [[[Infinity, 1], [40, 1], [40, 40]]]}',
                '{"polygons": [[[true, 1], [40, 1], [40, 40]]]}', '{"polygons": [[[1, 1], [40, 1], [40, 40]]], "holes": {}}',
                '{"polygons": [[[0.1, 0.1], [0.9, 0.1], [0.9, 0.9]]]}']:
-    llm.ask_as_is = lambda prompt, images, a=answer: a  # type: ignore[misc] # swapped on purpose for this check
+    llm.ask_as_is = lambda prompt, images, model=None, a=answer: a  # type: ignore[misc] # swapped on purpose for this check
     try:
         llm.paint_with_outlines("x", [Image.new("RGB", (64, 64))])
         outcome = "accepted"
@@ -94,7 +95,7 @@ for answer in ['{"polygons": [[["a","b"],["c","d"],["e","f"]]]}', '{"polygons": 
     except Exception as e:
         outcome = f"crash {type(e).__name__}"
     check(f"outlines: {answer[:40]!r} is a failed call", outcome == "CallFailed", outcome)
-llm.ask_as_is = lambda prompt, images: '{"polygons": [[["1", "1"], [40, 1], [40, 40], [1, 40]]], "holes": null}' # numbers as strings are read
+llm.ask_as_is = lambda prompt, images, model=None: '{"polygons": [[["1", "1"], [40, 1], [40, 40], [1, 40]]], "holes": null}' # numbers as strings are read
 painted = llm.paint_with_outlines("x", [Image.new("RGB", (64, 64))])
 check("outlines: a good answer is drawn", extract_water_mask(Image.new("RGB", (64, 64)), painted, "blue", READER["blue"]).sum() > 1000)
 llm.ask_as_is = real_ask
@@ -173,7 +174,16 @@ except ValueError as e:
     outcome = "refused" if "calibrate_reader.py --model gemini-3.1-flash-image" in str(e) else f"refused, but: {e}"
 check("reader: a model that was never calibrated has no reader (it is not scored with another model's cutoff)", outcome == "refused", outcome)
 check("reader: the calibrated model keeps the cutoff of the pilot", READER["blue"] == (10, None) and READER["magenta"] == (25, 10))
-calibrated = {m: json.loads((data.ROOT / "runs_calibration" / m / "result.json").read_text())["cutoff"] for m in masks.THRESHOLDS if m != "fake"}
+masks.THRESHOLDS["only-blue"] = {"blue": (10, None)} # a painter calibrated for SAR but not yet given an optical reader
+try:
+    masks.thresholds_for("only-blue", "magenta")
+    outcome = "a reader"
+except ValueError as e:
+    outcome = "refused" if "no magenta reader" in str(e) else f"refused, but: {e}"
+check("reader: a model with only a blue reader is refused for magenta, instead of a KeyError", outcome == "refused", outcome)
+del masks.THRESHOLDS["only-blue"]
+calibrated = {m: json.loads((data.ROOT / "runs_calibration" / llm.model_folder(m) / "result.json").read_text())["cutoff"]
+              for m in masks.THRESHOLDS if m != "fake"}
 check("reader: every model's blue cutoff is the one calibrate_reader.py measured for it (runs_calibration/<model>/result.json)",
       all(masks.THRESHOLDS[m]["blue"] == (cutoff, None) for m, cutoff in calibrated.items()), f"{calibrated}")
 
@@ -525,6 +535,113 @@ got, log = quiet(llm.draw, "x", [picture], picture.size)
 check("llm: a reply of the input's size is used exactly as sent, and nothing is printed", np.array_equal(np.asarray(got), np.asarray(picture)) and not log, log)
 llm.send, llm.provider, llm.last_reply = real_send, real_provider, ""
 
+# ---------------------------------------------------------------- OpenRouter: two roles, the two endpoints, reply shapes
+llm.use("openrouter")
+check("openrouter: FLUX.2 Klein paints and DeepSeek writes the critiques by default",
+      llm.model_name() == "black-forest-labs/flux.2-klein-4b" and llm.critic_name() == "deepseek/deepseek-v4.1-flash-1017",
+      f"{llm.model_name()} / {llm.critic_name()}")
+check("openrouter: one safe folder name per model; a critic run names both, so two critics never overwrite each other",
+      data.run_label("zero_shot") == "black-forest-labs__flux.2-klein-4b"
+      and data.run_label("generator_vs_critic") == "black-forest-labs__flux.2-klein-4b@deepseek__deepseek-v4.1-flash-1017",
+      data.run_label("generator_vs_critic"))
+check("openrouter: the aspect ratio is the allowed one closest to the picture",
+      llm.aspect_ratio((512, 512)) == "1:1" and llm.aspect_ratio((400, 300)) == "4:3", llm.aspect_ratio((400, 300)))
+check("openrouter: analysis reads a generator-only method from the generator folder of a critic run",
+      data.method_label("gen@critic", "zero_shot") == "gen" and data.method_label("gen@critic", "generator_vs_critic") == "gen@critic")
+
+saved_key, saved_post, saved_waits = os.environ.get("OPENROUTER_API_KEY"), httpx.post, llm.RATE_WAITS
+os.environ["OPENROUTER_API_KEY"] = "selftest"
+real_json = llm.openrouter_json
+calls: list[tuple[str, dict[str, Any]]] = []
+painted = overlay(picture, np.asarray(picture.convert("L")) < 100, "blue")
+truth_picture = masks.ground_truth_picture(samples[0].ground_truth("VH"))
+def image_reply(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+    calls.append((url, payload))
+    return {"data": [{"b64_json": base64.b64encode(reply_of(painted, "PNG")).decode()}], "model": payload["model"]}
+llm.openrouter_json = image_reply # swapped on purpose for this check: no call is made
+got, log = quiet(llm.paint, "paint this", [picture, truth_picture], picture.size)
+url, payload = calls[-1]
+check("openrouter: a paint call asks /images for PNG base64, 1:1, with every input picture as a reference",
+      url == llm.OPENROUTER_IMAGES and payload["model"] == llm.model_name() and payload["output_format"] == "png"
+      and payload["response_format"] == "b64_json" and payload["aspect_ratio"] == "1:1"
+      and len(payload["input_references"]) == 2
+      and payload["input_references"][0]["image_url"]["url"].startswith("data:image/png;base64,"), payload)
+check("openrouter: the painted picture comes back at the input's size and its format and model are recorded",
+      np.array_equal(np.asarray(got), np.asarray(painted)) and not log
+      and llm.last_reply == f"PNG RGB {picture.width}x{picture.height}" and llm.last_model_version == llm.model_name(),
+      f"{llm.last_reply} / {llm.last_model_version} / {log}")
+
+def text_reply(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+    calls.append((url, payload))
+    return {"choices": [{"message": {"content": [{"type": "text", "text": "Action: ADD\nBoundingBox: x1=1, y1=2, x2=3, y2=4"}]}}],
+            "model": payload["model"]}
+llm.openrouter_json = text_reply # swapped on purpose for this check
+answer = llm.ask("judge this", [picture])
+url, payload = calls[-1]
+check("openrouter: a critique asks /chat/completions of the text model, with the picture and then the prompt",
+      answer.startswith("Action: ADD") and url == llm.OPENROUTER_CHAT
+      and payload["model"] == llm.critic_name() == "deepseek/deepseek-v4.1-flash-1017"
+      and payload["messages"][0]["content"][0]["type"] == "image_url"
+      and payload["messages"][0]["content"][-1] == {"type": "text", "text": "judge this"}, payload)
+llm.openrouter_json = real_json
+llm.use("openrouter", "black-forest-labs/flux-3-image")
+calls.clear()
+llm.openrouter_json = image_reply # same fake reply, records the payload
+llm.paint("paint this", [picture], picture.size)
+_, flux3_payload = calls[-1]
+check("openrouter: FLUX 3 Image gets its 768 px setting and no unsupported output_format",
+      flux3_payload["resolution"] == "768" and "output_format" not in flux3_payload and flux3_payload["model"] == "black-forest-labs/flux-3-image",
+      flux3_payload)
+llm.openrouter_json = real_json
+llm.use("openrouter")
+
+class ORResponse: # an OpenRouter error reply, without the network
+    def __init__(self, status: int, body: str) -> None:
+        self.status_code, self.text, self.reason_phrase = status, body, "error"
+        self.request = httpx.Request("POST", llm.OPENROUTER_IMAGES)
+    def json(self) -> dict[str, Any]:
+        return {}
+httpx.post = lambda *args, **kwargs: ORResponse(402, '{"error":{"message":"Insufficient credits"}}')  # type: ignore[assignment] # no network
+try:
+    llm.openrouter_json(llm.OPENROUTER_IMAGES, {})
+    outcome = "no error"
+except llm.OutOfCredits:
+    outcome = "OutOfCredits"
+except Exception as e:
+    outcome = type(e).__name__
+check("openrouter: HTTP 402 stops the run as out of credits (a failed generation is not retried as a model failure)", outcome == "OutOfCredits", outcome)
+httpx.post = lambda *args, **kwargs: ORResponse(403, '{"error":{"message":"Key limit exceeded (weekly limit)."}}')  # type: ignore[assignment] # no network
+try:
+    llm.openrouter_json(llm.OPENROUTER_IMAGES, {})
+    outcome = "no error"
+except llm.OutOfCredits:
+    outcome = "OutOfCredits"
+except Exception as e:
+    outcome = type(e).__name__
+check("openrouter: HTTP 403 with a key or spend limit stops the run instead of retrying every image", outcome == "OutOfCredits", outcome)
+llm.RATE_WAITS = (0, 0, 0, 0) # no 30 s pause in the test
+httpx.post = lambda *args, **kwargs: ORResponse(429, '{"error":{"message":"Rate limit exceeded"}}')  # type: ignore[assignment] # no network
+try:
+    llm.retrying(lambda: llm.openrouter_json(llm.OPENROUTER_IMAGES, {}))
+    outcome = "no error"
+except llm.CallFailed:
+    outcome = "CallFailed (after the waits)"
+check("openrouter: an HTTP 429 is waited out, then becomes a failed model call", outcome == "CallFailed (after the waits)", outcome)
+httpx.post = saved_post
+os.environ["OPENROUTER_API_KEY"] = ""
+try:
+    llm.openrouter_key()
+    outcome = "no error"
+except RuntimeError:
+    outcome = "RuntimeError"
+check("openrouter: a missing key is a configuration crash, not a failed model call", outcome == "RuntimeError", outcome)
+if saved_key is None:
+    os.environ.pop("OPENROUTER_API_KEY", None)
+else:
+    os.environ["OPENROUTER_API_KEY"] = saved_key
+llm.RATE_WAITS = saved_waits
+llm.use("fake")
+
 # ---------------------------------------------------------------- the other analysis commands run
 log = printed(analyze.thresholds, Namespace(model="fake", band=None))
 check("analyze: thresholds runs and writes its table", (analyze.RESULTS / "threshold_sensitivity.csv").exists())
@@ -575,6 +692,28 @@ first_call = (folder / "step_1_output.png").stat().st_mtime_ns
 failed, log = quiet(run.run_all, "zero_shot", [again], data.OPTICAL, N, True)
 check("run: repeating a stopped --redo command goes on where it stopped, it does not start over",
       not failed and len(data.read_rows(folder)) == N and (folder / "step_1_output.png").stat().st_mtime_ns == first_call, log[-300:])
+
+# ---------------------------------------------------------------- a run whose critic differs names both models, and check() reads them back
+llm.use("fake", critic_model="fake-critic")
+probe = samples[0]
+probe_label = data.run_label("generator_vs_critic")
+check("provenance: a generator-only run does not record the critic; a critic run does",
+      data.made_with("zero_shot", "VH", probe)["critic"] == "fake"
+      and data.made_with("generator_vs_critic", "VH", probe)["critic"] == "fake-critic")
+data.Run("generator_vs_critic", "VH", probe, depends={"n": N})
+probe_dir = data.run_dir("generator_vs_critic", "VH", probe)
+check("provenance: a critic run lives under a folder that names the generator and the critic", probe_dir.parents[2].name == probe_label,
+      f"{probe_dir.parents[2].name} vs {probe_label}")
+check("provenance: check() reads both models back from run.json and finds the run current",
+      data.check(probe_dir, probe, "VH", "generator_vs_critic", probe_label) is None,
+      data.check(probe_dir, probe, "VH", "generator_vs_critic", probe_label))
+quiet(methods.generator_vs_critic, probe, "VH", 1)
+merged, _ = quiet(analyze.load_results, probe_label, "VH")
+check("analyze: a critic run label also reads its generator-only runs, so zero_shot and the loop are compared",
+      "zero_shot" in merged and probe in merged["zero_shot"]
+      and "generator_vs_critic" in merged and probe in merged["generator_vs_critic"],
+      f"{sorted(merged)}")
+llm.use("fake", critic_model="fake")
 
 shutil.rmtree(temp) # kept when a check fails, to look at
 print(f"\nall {passed} checks passed")

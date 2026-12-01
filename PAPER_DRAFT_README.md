@@ -143,6 +143,7 @@
     
      - Set up as the default: Gemini `gemini-nano-banana-2.1`, through LangChain (langchain-google-genai 4.4.2, langchain-core 1.7.0), with the provider's default settings (no temperature set in the code). The same model is both critic and generator (llm.py; requirements.txt).
      - Paths for ChatGPT (`gpt-4o`) and Claude exist in the code but were never run. Claude can't paint, so it answers with outlines of the water, a different task (llm.py).
+     - OpenRouter is supported with two models: FLUX.2 Klein (`black-forest-labs/flux.2-klein-4b`) paints through the Images API, DeepSeek V4.1 Flash (`deepseek/deepseek-v4.1-flash-1017`) writes the critics. Set with `--provider openrouter`, `--model` and `--critic-model`; not run yet, and the FLUX reader has to be calibrated first (decisions log D-071).
      - Every run saves the exact prompts, the model version the API reports, and the format of each returned picture, so runs can be checked later (data.py).
      - Before paying for runs, `selftest.py` runs every method with a fake model that misbehaves on purpose. On 2026-11-13 it stopped with an error at one of its own checks (see open questions).
      - Cost: TKTK (not run yet).
@@ -225,7 +226,7 @@ Still "citation needed":
 - **"Many are optical-only"**: Prithvi-EO-2.0 is, OlmoEarth and TerraMind are not. Suggest "some".
 - **Which methods go in the paper?** The outline names zero-shot, generator with oracle, critic with oracle and crop and paste. The code also has a majority vote, the model improving its own attempt, and a free-text critic without the oracle. Keep all eight rows in the master table, or only the outline's?
 - **Optical baseline**: the code has simple thresholds for SAR only. Add one for the optical columns (e.g. a water index), or leave those cells empty?
-- **No model runs yet.** All model results are TKTK. "Exact models used" can only be filled after the runs; Gemini `gemini-nano-banana-2.1` is the default that's set up, and ChatGPT and Claude were never run.
+- **No model runs yet.** All model results are TKTK. "Exact models used" can only be filled after the runs; Gemini `gemini-nano-banana-2.1` is the default that's set up, OpenRouter (FLUX.2 Klein + DeepSeek) is wired up but uncalibrated, and ChatGPT and Claude were never run.
 - **`selftest.py` stopped with an error on 2026-11-13.** At the outline check (`selftest.py` line 82), a reply with numbers written as text ("1") raised a failed-call error that the test didn't catch, and it exited with status 1. The code was being edited at the time. Fix and re-run before any paid run. The check counts in the notes also disagree (README 114, decisions log 113).
 - **Out-of-date notes**: the READMEs say 7 nearly dry S1S2-Water images; there are 8 (3 with none, 5 with 10-153 water pixels). The old draft's zero-shot prompt is older than the code's.
 - **S1 vs S2 label agreement on S1S2-Water**: README says 0.916 mean (17 images), the decisions log says 0.929. Not checked here, so left out of the draft.

@@ -1,6 +1,6 @@
 # Can an AI image model find water in SAR images, with no training?
 - Sentinel-1 SAR (VH) images from three public flood datasets: Sen1Floods11, S1S2-Water and GEOID-Flood
-- An image model (Gemini by default, through LangChain) is asked to paint the water. We test whether a critic in a loop, majority voting, or seeing the answer makes it better
+- An image model (Gemini by default, through LangChain; OpenRouter with FLUX.2 Klein and DeepSeek is also supported) is asked to paint the water. We test whether a critic in a loop, majority voting, or seeing the answer makes it better
 - All water counts, not only flooded land. Score: water IoU against each dataset's label
 - 60 test images: 20 per dataset, at random from each paper's test set, one per flood first
 - The same methods also run on the optical (Sentinel-2) picture of the same ground, for comparison
@@ -11,7 +11,7 @@
 2. Download: `./datasets_download/download_datasets.sh` (Sen1Floods11, S1S2-Water). GEOID-Flood comes from the authors' `get_data.py`, see the script
 3. Convert to PNGs: `python datasets_processing/convert_<dataset>.py`, then `python datasets_processing/export_optical.py`. Details in `datasets_processing/README.md`
 4. Pick the test images: `python data_selection/select_images.py`. Details in `data_selection/README.md`
-5. **Test for free first**: `python selftest.py` (130 checks, about a minute, no calls, `runs/` untouched). It runs every method on both bands with the fake model, which misbehaves on purpose the way real models do: no picture, a re-framed or shifted picture, boxes in other orders and scales, unreadable answers, critiques that say "radar" or "blue". Each check is a bug found once. Run it after every code change. `--provider fake` also works with `run.py` (results in `runs/fake/`, which `analyze.py` leaves out unless given `--model fake`)
+5. **Test for free first**: `python selftest.py` (164 checks, about a minute, no calls, `runs/` untouched). It runs every method on both bands with the fake model, which misbehaves on purpose the way real models do: no picture, a re-framed or shifted picture, boxes in other orders and scales, unreadable answers, critiques that say "radar" or "blue". Each check is a bug found once. Run it after every code change. `--provider fake` also works with `run.py` (results in `runs/fake/`, which `analyze.py` leaves out unless given `--model fake`)
 6. Run: `python run.py <method>` (SAR) or `python run.py <method> --band optical_rgb` (optical)
 7. Results, no calls and no keys needed: `python analyze.py summary | paired | thresholds | baseline | gallery` (see the top of `analyze.py`)
 
@@ -22,6 +22,13 @@ python run.py zero_shot --n 5                                 # 5 calls per imag
 python run.py voting                                          # no calls
 python run.py self_refine                                     # and the other methods
 python analyze.py summary
+```
+OpenRouter (FLUX.2 Klein paints, DeepSeek writes the critiques; `OPENROUTER_API_KEY` in `.env`):
+```
+python calibrate_reader.py --provider openrouter --model black-forest-labs/flux.2-klein-4b   # 10 calls, add the cutoff to masks.THRESHOLDS
+python run.py zero_shot --provider openrouter --n 5
+python run.py generator_vs_critic --provider openrouter
+python analyze.py summary --model 'black-forest-labs__flux.2-klein-4b@deepseek__deepseek-v4.1-flash-1017'
 ```
 
 ## Methods (`methods.py`)
@@ -45,8 +52,12 @@ python analyze.py summary
 - The box reader (`methods.parse_critique`): the last action and the last box in the reply count, before or after each other. The box is the last box word with at least 4 numbers after it; if it cannot be read the reply is refused, never swapped for an earlier (draft) box. `px` after a number is allowed. Each number goes to the coordinate named for it (`x1=..`, `[x1, y1, x2, y2] = [..]`, Gemini's `[ymin, xmin, ymax, xmax] = [..]`, `x=, y=, width=, height=`, `from x a to b, y c to d`); reading stops at the first complete box. Refused, never guessed: numbers without coordinate names (their x/y order is unknown), Gemini's `box_2d` (0..1000), a box outside the image, an `ImageSize` other than the image's (`width=.., height=..`, `W=.., H=..`, `.. x ..`, `.. by ..`), a number with a thousands comma (`1,000`) or with no space after a comma. A 0..1000 box whose numbers all fall inside the image cannot be caught: `analyze.py summary` reports the refused-box rate per method, and many refusals mean the accepted boxes are suspect too
 - `zero_shot` and `oracle_generator` keep every call: a failed call is written to `failures.csv` in the run folder and made again, so each image gets its n calls (five failures in a row give the image up; running again makes only the missing calls). `analyze.py summary` counts failed calls per method (column `failed`); the score is the mean of the n calls that worked
 
-## Models (`llm.py`, `--provider`, `--model`)
+## Models (`llm.py`, `--provider`, `--model`, `--critic-model`)
 - `gemini` (default): `gemini-nano-banana-2.1`. The only one tested on the real API
+- `openrouter`: two models. `--model` (the generator, default `black-forest-labs/flux.2-klein-4b`) paints through OpenRouter's Images API, with every input picture sent as an `input_reference`; `--critic-model` (the text model, default `deepseek/deepseek-v4.1-flash-1017`) writes the critics through chat completions and reads the pictures. Needs `OPENROUTER_API_KEY` in `.env`. Tested on the real API on 2026-11-30: 10 calibration calls and one smoke image. FLUX.2 Klein re-renders and colourises the whole scene instead of overlaying blue, so its masks are much larger than the labels on the calibration pictures; treat its scores as a model result, not a drop-in overlay (D-071 update)
+  - Calibrated 2026-11-30: noise 13.0, cutoff 15, entry in `masks.THRESHOLDS` (thin margin). If the model or the prompts change, recalibrate with `python calibrate_reader.py --provider openrouter --model black-forest-labs/flux.2-klein-4b` and replace the blue value; magenta is hand-set for every model. `run.py` refuses to start for a model with no entry
+  - `zero_shot`, `voting`, `self_refine` and `oracle_generator` depend only on the generator, so they live in `runs/<generator>/`. A method with a critic names both models: `runs/<generator>@<critic>/`, with `/` in an OpenRouter name written as `__` (e.g. `runs/black-forest-labs__flux.2-klein-4b@deepseek__deepseek-v4.1-flash-1017/generator_vs_critic/...`). Two critics of one generator never overwrite each other, and the second critic reuses the first one's paid zero-shot calls
+  - `--model` and `--critic-model` also work for the other providers; without `--critic-model` one model does both roles
 - `chatgpt`: `gpt-4o` with its image tool, not tested yet
 - `claude`: cannot paint, answers with outlines of the water that `llm.py` fills in. Not tested yet. A different way of answering, so do not compare it with the painters as if it were the same task
 - `fake`: no calls, for testing
@@ -54,12 +65,12 @@ python analyze.py summary
 
 ## Files
 ```
-llm.py            talks to the models through LangChain (paint, ask)
+llm.py            talks to the models (paint, ask): LangChain for Gemini/ChatGPT/Claude, HTTP for OpenRouter
 masks.py          the model's picture => mask, registration check, scoring
 data.py           paths, the test images and labels, saving and checking runs
 methods.py        the eight methods and their prompts
 run.py            runs a method (SAR or optical)
-selftest.py       130 checks with the misbehaving fake model, no calls: run before spending money
+selftest.py       164 checks with the misbehaving fake model, no calls: run before spending money
 analyze.py        tables and pictures from the saved runs, no calls
 datasets_download/    download script and the raw datasets
 datasets_processing/  converters (tifs => PNGs), SNAP graphs, optical pictures, VH windows
