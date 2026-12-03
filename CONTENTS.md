@@ -7,6 +7,8 @@ project_ver2/
 ├── CONTENTS.md                   this file
 ├── PAPER_REFERENCE.md            what the three dataset papers did, and how our setup compares
 ├── docs/decisions.md             every data, preprocessing, prompt, method, metric and evaluation decision, with evidence (PROPOSED until approved)
+├── docs/dataset_mirroring_spec.md   how each dataset paper and its code preprocessed and chose test images, and how we differ (D-070)
+├── docs/invented_rules_audit.md      every selection, cleanup and threshold rule we invented, who added it, whether you opted in (2026-11-19)
 ├── requirements.txt              pinned Python packages (Python 3.15)
 ├── requirements-lock.txt         every package in .venv with its exact version (pip freeze)
 ├── requirements-dev.txt          mypy and pyflakes, only for checking the code: .venv/bin/python -m mypy (settings in mypy.ini, strict)

@@ -758,6 +758,16 @@ Open: the reader calibration (D-064, D-068) used replies to the OLD zero-shot pr
 Evidence: selftest.py 147 checks pass; the new checks fail when a hint is put back in the zero-shot or crop prompt or in an optical swap
 Date: 2026-11-15
 
+## D-070  No image selection by a quality rule we made up, unless explicitly revisited
+Status: DIRECTED by the user in chat (2026-11-19): "I want to _ban_ selecting images based on any quality selection that we have come up with unless we _explicitly revisit it", and mirror each dataset's own preprocessing and selection
+Area: data
+Decision: Which images enter the test pool, and which are drawn from it, follows each dataset's paper and code (docs/dataset_mirroring_spec.md). A selection or exclusion rule of our own (valid share, water share, radar agreement, hand removal, scene exclusion) is not applied unless it has been explicitly revisited and approved. Plain random sampling from the test pool (D-003) is allowed.
+Why: Our own rules shape the sample and break comparability with the published scores.
+Rules this covers, still in the code until revisited: the >= 95% valid rule (D-004, APPROVED 2026-11-13, now in conflict with this entry); the >= 95% SAR rule and 8 tiles per scene for S1S2-Water, and the exclusion of scene 31 (D-009); the >= 95% rule for GEOID-Flood pieces (D-010). One-per-event-first (D-003) is our sampling design, not a quality rule: open whether it counts.
+Alternatives considered: none recorded
+Evidence: docs/dataset_mirroring_spec.md §4; data_selection/select_images.py:23, 108; datasets_processing/convert_s1s2_water.py:26, 50-52, 95; datasets_processing/convert_geoid_flood.py:21, 46
+Date: 2026-11-19
+
 ## D-071  OpenRouter: FLUX.2 Klein paints, DeepSeek writes the critiques
 Status: DIRECTED by the user in chat (2026-11-30): use OpenRouter, FLUX.2 Klein instead of Nano Banana, and DeepSeek instead of Gemini for the generator and critics. DeepSeek has no image output, so the roles are split: FLUX.2 Klein is the generator, DeepSeek is the text model (the critics)
 Area: methods, models, evaluation

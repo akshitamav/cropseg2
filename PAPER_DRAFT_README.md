@@ -47,6 +47,8 @@
        - SegVol [16]: on medical CT scans, it first makes a rough mask of the whole scan, then crops the region of interest, segments it again, and fills it back into the rough mask. It matches what we do, but it is mainly a step at use time (with a matching resizing step in training), and its model is trained.
      - Results: TKTK (not run yet).
    - Contributions (3 bullets, as in the outline)
+
+
      - A test of an image-generating model finding water with no training, on SAR and optical images of the same ground from three public flood datasets, next to simple thresholds on the same images.
      - Two upper bounds that tell apart where the loss comes from: a generator shown the true mask (can it draw what it is told?), and a critic shown the true mask (can its words steer the generator?).
      - TKTK (crop and paste): limit each fix to one area and do the merging in our code, not in the model. Tested with and without the oracle critic. Results TKTK (not run yet).
