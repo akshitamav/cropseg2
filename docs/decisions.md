@@ -834,3 +834,15 @@ Status: PROPOSED (measured; small, deliberately limited run)
 - Spend for this block: about $2.8 (calibration, 30 run images, 21 Gemini Carbon text calls); key remaining $8.95. No other FLUX 3 method was run.
 Evidence: `runs/black-forest-labs__flux-3-image/zero_shot/` (10), `runs/black-forest-labs__flux-3-image@google__gemini-4-carbon/generator_vs_critic_with_crop_and_paste/` (10); `runs_calibration/black-forest-labs__flux-3-image/result.json`; selftest 164 checks pass
 Date: 2026-12-01
+
+## D-072  Runtime caches and the reread path removed; llm.py is an object library
+Status: DIRECTED by the user in chat (2026-12-02): "rip out the caching logic, the 'reread' piece, and convert 'llm' from this lib of free standing functions into an object library"
+Area: code quality, evaluation
+Decision:
+- Runtime caches removed: `data.current_inputs` and `llm.chat_model` no longer use `functools.cache`; fingerprints and provider clients are rebuilt on every use. The two `lru_cache(maxsize=1)` calls in `datasets_processing/export_optical.py` remain: they only avoid re-reading a whole Sentinel-2 scene per tile during conversion.
+- The reread path removed: `data.reread`, `run.py --reread` and `reread_all`, and their selftest checks. A saved run whose reader changed is remade with `--redo` instead of re-read.
+- `llm.py` is an object library: `LLM(provider, model, critic_model, paint_color, rewrite)` carries the two roles and the call state (`last_model_version`, `last_reply`, `fails_in_a_row`) and has `paint` and `ask`. No module-level mutable provider state. `run.py`, `methods.py`, `data.py`, `calibrate_reader.py` and `selftest.py` create and pass the object; pure helpers (`retrying`, `openrouter_json`, `model_folder`) stay module-level. `data.run_label` and `run_dir` take explicit generator/critic names; `check` and `status` take the run label.
+- Live check of the object path (2026-12-02): `LLM("openrouter", "black-forest-labs/flux-3-image-klein")` with the default critic `deepseek/deepseek-v4.1-flash-1017`, on Sen1Floods11/Mekong_45934_S1Hand. Calibration 10/10 (noise 5.0 -> cutoff 10; JPEG RGB 1024x1024 replies, resized to 512), added to `masks.THRESHOLDS`. zero_shot n=1 IoU 0.004; generator_vs_critic step 1 0.014 after a DeepSeek critique; crop_and_paste step 1 0.004. run.json records generator, critic and thresholds `[10, None]`.
+- Verification: selftest 160 checks pass; mypy --strict clean.
+Evidence: commits `1efe45bb` (caches), `3be263d28f` (reread), `90f9e268` (LLM object); `runs_calibration/black-forest-labs__flux-3-image-klein/result.json`; live runs under `runs/black-forest-labs__flux-3-image-klein/` and `...@deepseek__deepseek-v4.1-flash-1017/`
+Date: 2026-12-02

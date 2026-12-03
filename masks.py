@@ -36,6 +36,7 @@ THRESHOLDS: dict[str, dict[str, Thresholds]] = { # model => paint colour => (blu
     "gemini-3.1-flash-lite-image": {"blue": (10, None), "magenta": (25, 10)}, # noise 9.0, cutoff 10: the same value, a thinner margin
     "black-forest-labs/flux.2-klein-4b": {"blue": (15, None), "magenta": (25, 10)}, # noise 13.0, cutoff 15 (2026-11-30); magenta hand-set
     "black-forest-labs/flux-3-image": {"blue": (10, None), "magenta": (25, 10)}, # noise 1.0, cutoff 10 (2026-12-01, 10 replies, 768 px)
+    "black-forest-labs/flux-3-image-klein": {"blue": (10, None), "magenta": (25, 10)}, # noise 5.0, cutoff 10 (2026-12-02, 10 replies, 1024 px)
     "fake": {"blue": (10, None), "magenta": (25, 10)}, # paints with overlay() below, which is read back at 10
 }
 
