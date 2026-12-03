@@ -18,7 +18,6 @@ import os
 import re
 import time
 from collections.abc import Callable
-from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 import numpy as np
@@ -117,7 +116,6 @@ OPENROUTER_OUTPUT_FORMATS: dict[str, str] = {"black-forest-labs/flux.2-klein-4b"
 OPENROUTER_RESOLUTIONS: dict[str, str] = {"black-forest-labs/flux-3-image": "768"}
 
 # The LangChain chat model of a provider and model name, draws=True means it may answer with a picture
-@cache
 def chat_model(name: str, model: str, draws: bool) -> Runnable[LanguageModelInput, AIMessage]:
     from dotenv import load_dotenv
     load_dotenv(Path(__file__).resolve().parent / ".env") # the API keys

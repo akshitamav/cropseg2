@@ -15,7 +15,6 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from functools import cache
 from pathlib import Path
 from typing import Any
 import numpy as np
@@ -174,7 +173,6 @@ def result_row(method: str, rows: list[Row]) -> Row:
 
 
 # What a run depends on now: the input, the label, the paint colour
-@cache
 def current_inputs(sample: Sample, band: str) -> dict[str, str]:
     return {"input": fingerprint(sample.image(band)), "truth": fingerprint(sample.ground_truth(band)), "color": PAINT_COLOR[band]}
 
