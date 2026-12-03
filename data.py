@@ -22,6 +22,7 @@ from PIL import Image
 import masks
 import prompts
 from masks import NO_DATA, PAINT_COLOR, WATER, Labels, Mask, Thresholds, extract_water_mask, mask_image, score
+from llm import LLM, MAX_SIDE, OPENROUTER_RESOLUTIONS, model_folder
 
 ROOT = Path(__file__).resolve().parent # the project folder
 INPUTS = ROOT / "datasets_processing" / "datasets_converted" # <dataset>/<image>/{VH,optical_rgb,ground_truth*}.png
@@ -134,14 +135,11 @@ def fingerprint(picture: Image.Image | np.ndarray[Any, Any]) -> str:
 # The run folder's model name. A run whose result depends on the critic names both models, so two critics of one generator
 # never overwrite each other; zero_shot, voting, self_refine and oracle_generator name only the generator (a second critic
 # reuses their paid calls). "/" in an OpenRouter model name becomes "__" (llm.model_folder)
-def run_label(method: str, generator: str | None = None, critic: str | None = None) -> str:
-    import llm
-    generator = generator or llm.model_name()
-    label = llm.model_folder(generator)
+def run_label(method: str, generator: str, critic: str) -> str:
+    label = model_folder(generator)
     if method not in CRITIC_METHODS:
         return label
-    critic = critic or llm.critic_name()
-    return label if critic == generator else f"{label}@{llm.model_folder(critic)}"
+    return label if critic == generator else f"{label}@{model_folder(critic)}"
 
 
 # The model folder a method's run is in, given a run label ("generator" or "generator@critic"). Analysis takes one label
@@ -150,9 +148,9 @@ def method_label(label: str, method: str) -> str:
     return label if method in CRITIC_METHODS or "@" not in label else label.split("@", 1)[0]
 
 
-def run_dir(method: str, band: str, sample: Sample, model: str | None = None) -> Path:
+def run_dir(method: str, band: str, sample: Sample, model: str) -> Path:
     folder = method if band == "VH" else f"{method}_{band}"
-    return RUNS / (model or run_label(method)) / folder / sample.dataset / sample.image_id
+    return RUNS / model / folder / sample.dataset / sample.image_id
 
 
 # Rows of a scores.csv, empty if there is none
@@ -179,14 +177,13 @@ def current_inputs(sample: Sample, band: str) -> dict[str, str]:
 
 # The settings that can change THIS run's result (so changing a crop setting does not make a zero-shot run stale)
 def run_settings(method: str, generator: str) -> dict[str, Any]:
-    import llm
     import methods
     settings: dict[str, Any] = {}
     if method != "voting": # voting makes no call
-        settings.update(max_side=llm.MAX_SIDE)
+        settings.update(max_side=MAX_SIDE)
         if generator.startswith("claude-"): # only Claude answers with outlines (any Claude model, not only the default)
             settings["outline_note"] = hashlib.sha256(prompts.OUTLINE_NOTE.encode()).hexdigest()[:16]
-        if resolution := llm.OPENROUTER_RESOLUTIONS.get(generator): # an output setting that can change the picture
+        if resolution := OPENROUTER_RESOLUTIONS.get(generator): # an output setting that can change the picture
             settings["resolution"] = resolution
     if "crop_and_paste" in method:
         settings.update(crop_margin=methods.CROP_MARGIN, crop_min_side=methods.MIN_SIDE, crop_send_side=methods.SEND_SIDE)
@@ -195,12 +192,8 @@ def run_settings(method: str, generator: str) -> dict[str, Any]:
 
 # How a run is made: the model, the mask thresholds of that model, a fingerprint of the exact prompts (methods.prompt_fingerprint),
 # and its settings
-def made_with(method: str, band: str, sample: Sample, generator: str | None = None,
-              critic: str | None = None) -> dict[str, Any]:
-    import llm
+def made_with(method: str, band: str, sample: Sample, generator: str, critic: str) -> dict[str, Any]:
     import methods
-    generator = generator or llm.model_name()
-    critic = critic or llm.critic_name()
     if method not in CRITIC_METHODS: # these make no text call: a second critic must reuse their paid calls
         critic = generator
     return {"model": run_label(method, generator, critic), "generator": generator, "critic": critic,
@@ -222,30 +215,29 @@ def library_versions() -> dict[str, str | None]:
 
 
 # Fingerprints of the zero-shot picture the loop methods start from, and of the zero-shot masks voting counts
-def zero_shot_start(band: str, sample: Sample, model: str | None = None) -> str | None:
+def zero_shot_start(band: str, sample: Sample, model: str) -> str | None:
     path = run_dir("zero_shot", band, sample, model) / "step_1_output.png"
     return fingerprint(Image.open(path).convert("RGB")) if path.exists() else None
 
 
-def zero_shot_votes(band: str, sample: Sample, model: str | None = None) -> list[str]:
+def zero_shot_votes(band: str, sample: Sample, model: str) -> list[str]:
     folder = run_dir("zero_shot", band, sample, model)
     return [fingerprint(Image.open(folder / f"step_{r['step']}_mask.png")) for r in read_rows(folder)]
 
 
 # Why a saved run no longer matches what it would be made from today, or None if it does
 # A run without run.json, or whose run.json lacks a key (made by older code), counts as stale: what it was made with is unknown
-def check(folder: Path, sample: Sample, band: str, method: str, model: str | None = None, ignore: Sequence[str] = ()) -> str | None:
+def check(folder: Path, sample: Sample, band: str, method: str, model: str, ignore: Sequence[str] = ()) -> str | None:
     path = folder / "run.json"
     if not path.exists():
         return "it has no run.json (made by older code)"
     made = json.loads(path.read_text())
     if "n" not in made: # every method records it (calls, cycles, or the number of votes)
         return "its run.json does not record n (made by older code)"
-    label = model or run_label(method)
-    if made.get("model") != label:
+    if made.get("model") != model:
         return "its model changed since the run"
     # what the run was made with: both roles as recorded, so a saved run of another model is checked with that model's settings
-    generator = str(made.get("generator") or made.get("model") or label)
+    generator = str(made.get("generator") or made.get("model") or model)
     critic = str(made.get("critic") or generator)
     for key, now in {**current_inputs(sample, band), **made_with(method, band, sample, generator, critic)}.items():
         if key in ignore or (key == "critic" and method not in CRITIC_METHODS):
@@ -284,35 +276,35 @@ def write_rows(folder: Path, rows: list[Row]) -> None:
 #   resume=True keeps the saved steps (refused if the run no longer matches its inputs). Otherwise the old steps are deleted
 #   depends: what else the run is made from (start, votes), kept in run.json for check()
 class Run:
-    def __init__(self, method: str, band: str, sample: Sample, resume: bool = False, depends: dict[str, Any] | None = None) -> None:
-        import llm
-        self.dir = run_dir(method, band, sample)
+    def __init__(self, method: str, band: str, sample: Sample, llm: LLM, resume: bool = False,
+                 depends: dict[str, Any] | None = None) -> None:
+        self.llm = llm
+        self.dir = run_dir(method, band, sample, run_label(method, llm.model, llm.critic))
         self.input, self.gt, self.color = sample.image(band), sample.ground_truth(band), PAINT_COLOR[band]
-        self.thresholds = masks.thresholds_for(llm.model_name(), self.color) # this model's reader, or stop before the first call
+        self.thresholds = masks.thresholds_for(llm.model, self.color) # this model's reader, or stop before the first call
         self.rows = read_rows(self.dir) if resume else []
-        if self.rows and (problem := check(self.dir, sample, band, method)):
+        if self.rows and (problem := check(self.dir, sample, band, method, run_label(method, llm.model, llm.critic))):
             raise StaleRun(f"the saved steps cannot be continued: {problem}. Run again with --redo")
         if not resume and self.dir.exists():
             for old in [*self.dir.glob("step_*"), self.dir / "scores.csv", self.dir / "failures.csv"]:
                 old.unlink(missing_ok=True)
         self.dir.mkdir(parents=True, exist_ok=True)
-        made = {**current_inputs(sample, band), **made_with(method, band, sample), **(depends or {}), "libraries": library_versions()}
+        made = {**current_inputs(sample, band), **made_with(method, band, sample, llm.model, llm.critic), **(depends or {}), "libraries": library_versions()}
         (self.dir / "run.json").write_text(json.dumps(made, indent=1))
         self.input.save(self.dir / "input.png")
         Image.fromarray(self.gt).save(self.dir / "ground_truth.png")
 
     # Saves and scores one step: give the model's picture (`painted`) or a finished `mask`
     def add(self, step: int, painted: Image.Image | None = None, mask: Mask | None = None, text: str | None = None, note: str = "") -> None:
-        import llm
         if painted is not None:
             painted.save(self.dir / f"step_{step}_output.png")
         mask, scores = measured(self.input, self.gt, self.color, self.thresholds, painted, mask)
         mask_image(mask).save(self.dir / f"step_{step}_mask.png")
         if text is not None:
             (self.dir / f"step_{step}_critique.txt").write_text(text)
-        self.rows.append({"step": step, **scores, "model_version": llm.last_model_version, "reply": llm.last_reply, "note": note})
-        reply = llm.last_reply
-        llm.last_model_version = llm.last_reply = "" # so a step without a call (a start, a vote, a failed call) does not inherit them
+        self.rows.append({"step": step, **scores, "model_version": self.llm.last_model_version, "reply": self.llm.last_reply, "note": note})
+        reply = self.llm.last_reply
+        self.llm.last_model_version = self.llm.last_reply = "" # so a step without a call (a start, a vote, a failed call) does not inherit them
         print(f"    step {step}: IoU {scores['iou']:.3f}  (precision {scores['precision']:.2f}, recall {scores['recall']:.2f})"
               + (f"  reply {reply}" if reply else ""))
         write_rows(self.dir, self.rows) # after every step, so a crash keeps what is done
@@ -355,12 +347,12 @@ def steps_wanted(method: str, n: int) -> int:
 # Whether a run is finished, and why not or why it is left alone: (finished, message or None)
 #   A run that no longer matches its inputs is left alone (it would cost calls to redo), except voting, which is free
 #   A loop run with another number of cycles than --n is left alone too: its result would be a different method
-def status(method: str, band: str, sample: Sample, n: int) -> tuple[bool, str | None]:
-    folder = run_dir(method, band, sample)
+def status(method: str, band: str, sample: Sample, n: int, model: str) -> tuple[bool, str | None]:
+    folder = run_dir(method, band, sample, model)
     rows = read_rows(folder)
     if not rows:
         return False, None
-    problem = check(folder, sample, band, method)
+    problem = check(folder, sample, band, method, model)
     if problem:
         return (False, f"stale ({problem}), made again") if method == "voting" else (True, f"stale ({problem}), skipped: use --redo")
     have, wanted = len(rows), steps_wanted(method, n)

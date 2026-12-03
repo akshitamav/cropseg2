@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
-import llm
+from llm import CallFailed, LLM, PROVIDERS, model_folder
 from data import INPUTS, ROOT, Sample, load_samples
 from masks import NO_DATA, Thresholds, box_mean, extract_water_mask
 from prompts import ZERO_SHOT_PROMPT
@@ -63,7 +63,7 @@ def draw() -> list[tuple[str, str]]:
     return picks
 
 
-def make_calls(folder: Path) -> None:
+def make_calls(folder: Path, llm: LLM) -> None:
     for dataset, image_id in PICTURES:
         out = folder / f"{dataset}__{image_id}"
         if (out / "output.png").exists():
@@ -74,7 +74,7 @@ def make_calls(folder: Path) -> None:
         picture.save(out / "input.png")
         try:
             painted = llm.paint(ZERO_SHOT_PROMPT, [picture], picture.size)
-        except llm.CallFailed as e: # counted and reported, the measurement uses the replies that came
+        except CallFailed as e: # counted and reported, the measurement uses the replies that came
             (out / "failed.txt").write_text(f"{type(e).__name__}: {e}\n")
             print(f"  {dataset}/{image_id}: FAILED {e}")
             continue
@@ -116,7 +116,7 @@ def measure(folder: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Measure the colour noise of the model's replies on 10 non-test pictures")
-    parser.add_argument("--provider", default="gemini", choices=llm.PROVIDERS)
+    parser.add_argument("--provider", default="gemini", choices=PROVIDERS)
     parser.add_argument("--model", help="the image model to calibrate, e.g. gemini-3.1-flash-lite-image or "
                         "black-forest-labs/flux.2-klein-4b (--provider openrouter)")
     parser.add_argument("--measure-only", action="store_true", help="no calls, measure the saved replies again")
@@ -126,10 +126,10 @@ def main() -> None:
         raise SystemExit(f"calibration pictures that are test pictures: {overlap}")
     if draw() != PICTURES:
         raise SystemExit(f"the draw (seed {SEED}) no longer gives the recorded pictures: {draw()}")
-    llm.use(args.provider, args.model)
-    folder = ROOT / "runs_calibration" / llm.model_folder()
+    llm = LLM(args.provider, args.model)
+    folder = ROOT / "runs_calibration" / model_folder(llm.model)
     if not args.measure_only:
-        make_calls(folder)
+        make_calls(folder, llm)
     measure(folder)
 
 

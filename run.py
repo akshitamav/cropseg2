@@ -9,8 +9,8 @@
 # made with another --n, are reported and left alone (data.status); --redo makes those again, and only those: a finished,
 # up-to-date run is never paid for twice, so repeating a --redo command goes on where it stopped
 import argparse
-import llm
-from data import BANDS, DATASETS, OPTICAL, Sample, StaleRun, load_samples, status
+from data import BANDS, DATASETS, OPTICAL, Sample, StaleRun, load_samples, run_label, status
+from llm import CallFailed, LLM, OutOfCredits, PROVIDERS, ServiceDown
 from masks import PAINT_COLOR, thresholds_for
 from methods import METHODS, optical_prompt
 
@@ -20,17 +20,17 @@ MODEL_DOWN_IMAGES = 3 # this many images in a row given up for failed model call
 # Runs the method on every sample that is not done yet. Out of credits stops the run; an image with llm.MAX_FAILS_IN_A_ROW failed
 # model calls in a row (in every method; fewer are retried, or in a loop are steps that change nothing) is given up, and
 # MODEL_DOWN_IMAGES of them in a row stop the run. Any other error skips the image. Returns the images not done
-def run_all(method: str, samples: list[Sample], band: str, n: int, redo: bool = False) -> list[str]:
+def run_all(method: str, samples: list[Sample], band: str, n: int, llm: LLM, redo: bool = False) -> list[str]:
     failed, down_in_a_row = [], 0
     for i, sample in enumerate(samples, 1):
-        llm.fails_in_a_row = 0 # the failed-call limit counts within one image
-        print(f"[{i}/{len(samples)}] {llm.roles()} {method} {band}  {sample.dataset}/{sample.image_id}", flush=True)
+        llm.reset_failures() # the failed-call limit counts within one image
+        print(f"[{i}/{len(samples)}] {llm.roles} {method} {band}  {sample.dataset}/{sample.image_id}", flush=True)
         if band == OPTICAL:
             llm.rewrite = optical_prompt(sample.dataset)
         else:
             llm.rewrite = None
         llm.paint_color = PAINT_COLOR[band]
-        done, message = status(method, band, sample, n)
+        done, message = status(method, band, sample, n, run_label(method, llm.model, llm.critic))
         remake = redo and message is not None # stale, or a loop run of another n
         if done and not remake:
             print(f"    {message}" if message else "    done, skipped")
@@ -40,10 +40,10 @@ def run_all(method: str, samples: list[Sample], band: str, n: int, redo: bool = 
         if message:
             print(f"    {message}" + ("  -> --redo: made again" if remake else ""))
         try:
-            METHODS[method](sample, band, n, redo=remake)
-        except llm.OutOfCredits:
+            METHODS[method](llm, sample, band, n, redo=remake)
+        except OutOfCredits:
             raise SystemExit(f"\n{llm.provider} credits are used up. Top up, then run the same command again")
-        except (llm.ServiceDown, llm.CallFailed) as e:
+        except (ServiceDown, CallFailed) as e:
             print(f"    GIVEN UP (failed model call): {e}")
             failed.append(sample.image_id)
             down_in_a_row += 1
@@ -67,7 +67,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run one method on the selected images")
     parser.add_argument("method", choices=METHODS)
     parser.add_argument("--band", default="VH", choices=BANDS, help="VH = the SAR picture, optical_rgb = the Sentinel-2 picture")
-    parser.add_argument("--provider", default="gemini", choices=llm.PROVIDERS, help="fake = no calls, no cost, for testing")
+    parser.add_argument("--provider", default="gemini", choices=PROVIDERS, help="fake = no calls, no cost, for testing")
     parser.add_argument("--model", help="the image model (paints); default: the provider's default in llm.py. OpenRouter: "
                         "black-forest-labs/flux.2-klein-4b")
     parser.add_argument("--critic-model", help="the text model (critics); default: the image model, except OpenRouter: "
@@ -79,13 +79,13 @@ def main() -> None:
     parser.add_argument("--redo", action="store_true", help="make again the runs that are stale or of another --n (never a finished, "
                         "up-to-date one). zero_shot: the methods built on it then become stale")
     args = parser.parse_args()
-    llm.use(args.provider, args.model, args.critic_model)
+    llm = LLM(args.provider, args.model, args.critic_model)
     try: # before any call is paid for: a model whose paint was never measured is not scored with another model's cutoff
-        thresholds_for(llm.model_name(), PAINT_COLOR[args.band])
+        thresholds_for(llm.model, PAINT_COLOR[args.band])
     except ValueError as e:
         raise SystemExit(str(e))
     samples = load_samples(args.dataset, args.image, args.limit)
-    failed = run_all(args.method, samples, args.band, args.n, args.redo)
+    failed = run_all(args.method, samples, args.band, args.n, llm, args.redo)
     raise SystemExit(1 if failed else 0) # a non-zero exit when any image was not done, for scripts that chain runs
 
 

@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image, ImageDraw, ImageFont
-import llm
+from llm import MODELS
 import data
 from data import (CALL_METHODS, DATASETS, DRY, OPTICAL, ROOT, VH_WINDOW_DB, Row, Sample, check, flood_of, load_samples,
                   failed_calls, planned_n, read_rows, result_row, run_dir)
@@ -395,7 +395,7 @@ def montage(panels: list[tuple[Image.Image, str]]) -> Image.Image:
 
 
 def gallery(args: argparse.Namespace) -> None:
-    model = args.model or llm.MODELS["gemini"]
+    model = args.model or MODELS["gemini"]
     for band in [args.band] if args.band else ("VH", OPTICAL):
         shutil.rmtree(GALLERY / band, ignore_errors=True) # only the band being rebuilt
         results = load_results(model, band)

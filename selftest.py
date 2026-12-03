@@ -28,6 +28,7 @@ import methods
 import prompts
 from methods import METHODS, LOOP_METHODS, optical_prompt, parse_critique, self_refine
 from prompts import GENERATOR_PROMPT, ZERO_SHOT_PROMPT
+fake = llm.LLM("fake")
 
 N = 3 # cycles and calls in the end-to-end runs
 READER = {color: masks.thresholds_for("gemini-nano-banana-2.1", color) for color in ("blue", "magenta")} # the reader the pilot and calibration used
@@ -81,24 +82,24 @@ check("box: 'ImageSize: 1024 by 1024' is refused", "refused" in box("Action: ADD
 check("box: an 'ImageSize: 1000 x 1000' line is refused", "refused" in box("Action: ADD\nBoundingBox: x1=100, y1=200, x2=450, y2=500\nImageSize: 1000 x 1000"))
 
 # ---------------------------------------------------------------- Claude's outlines: anything malformed is a failed call, not a crash
-real_ask = llm.ask_as_is
+real_ask = fake.ask_as_is
 for answer in ['{"polygons": [[["a","b"],["c","d"],["e","f"]]]}', '{"polygons": [[[1,2,3],[4,5,6],[7,8,9]]]}', '{"polygons": null}', "no JSON at all",
                '{"polygons": [[[1e30, 1], [40, 1], [40, 40]]]}', '{"polygons": [[[NaN, 1], [40, 1], [40, 40]]]}', '{"polygons": [[[Infinity, 1], [40, 1], [40, 40]]]}',
                '{"polygons": [[[true, 1], [40, 1], [40, 40]]]}', '{"polygons": [[[1, 1], [40, 1], [40, 40]]], "holes": {}}',
                '{"polygons": [[[0.1, 0.1], [0.9, 0.1], [0.9, 0.9]]]}']:
-    llm.ask_as_is = lambda prompt, images, model=None, a=answer: a  # type: ignore[misc] # swapped on purpose for this check
+    fake.ask_as_is = lambda prompt, images, model=None, a=answer: a  # type: ignore[method-assign, misc] # swapped on purpose for this check
     try:
-        llm.paint_with_outlines("x", [Image.new("RGB", (64, 64))])
+        fake.paint_with_outlines("x", [Image.new("RGB", (64, 64))])
         outcome = "accepted"
     except llm.CallFailed:
         outcome = "CallFailed"
     except Exception as e:
         outcome = f"crash {type(e).__name__}"
     check(f"outlines: {answer[:40]!r} is a failed call", outcome == "CallFailed", outcome)
-llm.ask_as_is = lambda prompt, images, model=None: '{"polygons": [[["1", "1"], [40, 1], [40, 40], [1, 40]]], "holes": null}' # numbers as strings are read
-painted = llm.paint_with_outlines("x", [Image.new("RGB", (64, 64))])
+fake.ask_as_is = lambda prompt, images, model=None: '{"polygons": [[["1", "1"], [40, 1], [40, 40], [1, 40]]], "holes": null}' # type: ignore[method-assign]
+painted = fake.paint_with_outlines("x", [Image.new("RGB", (64, 64))])
 check("outlines: a good answer is drawn", extract_water_mask(Image.new("RGB", (64, 64)), painted, "blue", READER["blue"]).sum() > 1000)
-llm.ask_as_is = real_ask
+fake.ask_as_is = real_ask  # type: ignore[method-assign]
 check("box: Gemini's box_2d (0..1000) is refused", "refused" in box('Action: ADD\nBoundingBox: {"box_2d": [120, 300, 240, 480]}'))
 check("box: an ImageSize other than the image's is refused", "refused" in box("Action: ADD\nBoundingBox: x1=100, y1=200, x2=450, y2=500\nImageSize: width=1000, height=1000"))
 check("box: the right ImageSize is accepted", box("Action: ADD\nBoundingBox: x1=10, y1=20, x2=60, y2=80\nImageSize: width=512, height=512") == (10, 20, 60, 80))
@@ -138,7 +139,7 @@ try:
     outcome = "read"
 except AssertionError:
     outcome = "refused"
-check("mask: a picture of another size than the input is refused, not resized quietly (llm.paint resizes, and says so)", outcome == "refused", outcome)
+check("mask: a picture of another size than the input is refused, not resized quietly (fake.paint resizes, and says so)", outcome == "refused", outcome)
 
 optical = [s.image(data.OPTICAL) for s in data.load_samples()]
 missed = [int((~extract_water_mask(o, overlay(o, np.ones(o.size[::-1], bool), "magenta"), "magenta", READER["magenta"])).sum()) for o in optical]
@@ -188,9 +189,9 @@ check("reader: every model's blue cutoff is the one calibrate_reader.py measured
       all(masks.THRESHOLDS[m]["blue"] == (cutoff, None) for m, cutoff in calibrated.items()), f"{calibrated}")
 
 # ---------------------------------------------------------------- optical prompts
-llm.rewrite = optical_prompt("sen1floods11")
+fake.rewrite = optical_prompt("sen1floods11")
 critique = "The radar shadow is fine, but the dark blue lake at top-left was missed."
-sent = llm.prompt_of(GENERATOR_PROMPT, {"critique": critique})
+sent = fake.prompt_of(GENERATOR_PROMPT, {"critique": critique})
 check("optical: the critic's words are sent as written", critique in sent)
 # The generator prompts (the ones that make a picture) say what the image is, not what to look for in it (D-069)
 generators = [ZERO_SHOT_PROMPT, prompts.ORACLE_GENERATOR_PROMPT, prompts.SELF_REFINE_PROMPT, GENERATOR_PROMPT, prompts.FIX_PROMPT, prompts.CROP_PROMPT]
@@ -204,34 +205,37 @@ check("prompts: ... also not in the optical versions, which only name the kind o
 check("optical: no prompt keeps the SAR rule 'dark areas missed, bright areas marked'",
       not any("bright areas" in optical_prompt(d)(p) for d in data.DATASETS for m in METHODS for p in methods.PROMPTS[m]))
 check("optical: the template's SAR words and blue are swapped", "SAR" not in sent.replace(critique, "") and "magenta overlay" in sent)
-llm.rewrite = None
+fake.rewrite = None
 
 # ---------------------------------------------------------------- end to end with the misbehaving fake, in a temp folder
 temp = Path(tempfile.mkdtemp(prefix="selftest_"))
 data.RUNS, analyze.RESULTS, analyze.GALLERY = temp / "runs", temp / "results", temp / "gallery"
-llm.use("fake")
+fake = llm.LLM("fake")
+
+def run_all(method: str, samples: list[data.Sample], band: str, n: int, redo: bool = False) -> list[str]:
+    return run.run_all(method, samples, band, n, fake, redo)
 samples = data.load_samples(limit=2) # 2 per dataset, so a method missing one image shows in the summary
 logs = ""
 for band in data.BANDS:
     for method in METHODS:
-        failed, log = quiet(run.run_all, method, samples, band, N) # one go: a failed call is retried, not a reason to run again
+        failed, log = quiet(run_all, method, samples, band, N) # one go: a failed call is retried, not a reason to run again
         logs += log
         check(f"run: {method} {band} finishes every image in one go", not failed, log[-400:])
-runs = [data.run_dir(m, b, s) for m in LOOP_METHODS for b in data.BANDS for s in samples]
+runs = [data.run_dir(m, b, s, "fake") for m in LOOP_METHODS for b in data.BANDS for s in samples]
 notes = " ".join(r["note"] for folder in runs for r in data.read_rows(folder))
 check("run: every loop run has step 0 plus n cycles", all(len(data.read_rows(f)) == N + 1 for f in runs))
 check("run: a failed call is a step that changes nothing", "call failed" in notes)
 check("run: a refused box is a step that changes nothing", "refused" in notes)
 check("run: a model picture of another size or shape is resized, not refused, and the output says so",
       "another shape" not in notes and re.search(r"the model's picture is \d+x\d+, resized to", logs))
-log = printed(run.run_all, "self_refine", samples, "VH", N)
+log = printed(run_all, "self_refine", samples, "VH", N)
 check("run: finished runs are skipped", log.count("done, skipped") == len(samples))
-logged = sum(data.failed_calls(data.run_dir(m, b, s)) for m in data.CALL_METHODS for b in data.BANDS for s in samples)
+logged = sum(data.failed_calls(data.run_dir(m, b, s, "fake")) for m in data.CALL_METHODS for b in data.BANDS for s in samples)
 made = len(data.CALL_METHODS) * len(data.BANDS) * len(samples) * N
 check("run: failed zero-shot and oracle-generator calls are written to failures.csv and retried, every image has its n calls",
-      logged > 0 and all(len(data.read_rows(data.run_dir(m, b, s))) == N for m in data.CALL_METHODS for b in data.BANDS for s in samples),
+      logged > 0 and all(len(data.read_rows(data.run_dir(m, b, s, "fake"))) == N for m in data.CALL_METHODS for b in data.BANDS for s in samples),
       f"{logged} failed of {logged + made} calls")
-replies = {r.get("reply") for m in METHODS for b in data.BANDS for s in samples for r in data.read_rows(data.run_dir(m, b, s))
+replies = {r.get("reply") for m in METHODS for b in data.BANDS for s in samples for r in data.read_rows(data.run_dir(m, b, s, "fake"))
            if r["step"] != "0" and "nothing changed" not in r["note"] and m != "voting"}
 check("run: each painted step records the reply's format and size", replies and all(re.fullmatch(r"fake RGB \d+x\d+", x or "") for x in replies), f"{replies}")
 starts = {r.get("reply") for f in runs for r in data.read_rows(f) if r["step"] == "0"}
@@ -242,11 +246,11 @@ check("run: a step records the version of its own call; a loop's start records t
       f"starts {starts}, painted steps {painted_versions}")
 
 # ---------------------------------------------------------------- run.json from before n was kept, and other lengths
-folder = data.run_dir("self_refine", "VH", samples[0])
+folder = data.run_dir("self_refine", "VH", samples[0], "fake")
 made = json.loads((folder / "run.json").read_text())
 (folder / "run.json").write_text(json.dumps({k: v for k, v in made.items() if k != "n"}))
-check("status: a run.json without n (older code) is stale and left alone", "does not record n" in (data.status("self_refine", "VH", samples[0], N)[1] or ""))
-check("status: a run asked with another n is left alone", data.status("self_refine", "VH", samples[0], N + 2)[0])
+check("status: a run.json without n (older code) is stale and left alone", "does not record n" in (data.status("self_refine", "VH", samples[0], N, "fake")[1] or ""))
+check("status: a run asked with another n is left alone", data.status("self_refine", "VH", samples[0], N + 2, "fake")[0])
 (folder / "run.json").write_text(json.dumps(made))
 
 # ---------------------------------------------------------------- a run that stopped part way is not a result
@@ -257,7 +261,7 @@ with open(folder / "scores.csv", "w", newline="") as f:
     writer.writerows(rows[:2])
 results, log = quiet(analyze.load_results, "fake", "VH")
 check("analyze: a stopped run is left out and named", samples[0] not in results["self_refine"] and "1 of its 3 cycles" in log)
-check("run: a stopped run is made again", not data.status("self_refine", "VH", samples[0], N)[0])
+check("run: a stopped run is made again", not data.status("self_refine", "VH", samples[0], N, "fake")[0])
 
 # ---------------------------------------------------------------- summary compares on the same images, paired skips ceilings
 log = printed(analyze.summary, Namespace(model="fake", band="VH"))
@@ -273,22 +277,22 @@ check("paired: no interval or test for a result picked with the truth", "95%" no
 check("paired: failed model calls are shown next to each loop method", log.count("failed model calls:") >= 2)
 
 # ---------------------------------------------------------------- provenance: a run made with other prompts, thresholds or model is stale
-folder = data.run_dir("zero_shot", "VH", samples[1])
-check("provenance: an unchanged run is not stale", data.check(folder, samples[1], "VH", "zero_shot") is None)
+folder = data.run_dir("zero_shot", "VH", samples[1], "fake")
+check("provenance: an unchanged run is not stale", data.check(folder, samples[1], "VH", "zero_shot", "fake") is None)
 saved_prompts = methods.PROMPTS["zero_shot"]
 methods.PROMPTS["zero_shot"] = [saved_prompts[0] + " Use a darker blue."]
-check("provenance: a changed prompt makes the run stale", "prompts changed" in (data.check(folder, samples[1], "VH", "zero_shot") or ""))
+check("provenance: a changed prompt makes the run stale", "prompts changed" in (data.check(folder, samples[1], "VH", "zero_shot", "fake") or ""))
 methods.PROMPTS["zero_shot"] = saved_prompts
 real_thresholds = dict(masks.THRESHOLDS["fake"])
 masks.THRESHOLDS["fake"]["blue"] = (masks.THRESHOLDS["fake"]["blue"][0] + 1, None)
-check("provenance: changed mask thresholds make the run stale", "thresholds changed" in (data.check(folder, samples[1], "VH", "zero_shot") or ""))
+check("provenance: changed mask thresholds make the run stale", "thresholds changed" in (data.check(folder, samples[1], "VH", "zero_shot", "fake") or ""))
 masks.THRESHOLDS["fake"].update(real_thresholds)
 made = json.loads((folder / "run.json").read_text())
 (folder / "run.json").write_text(json.dumps({k: v for k, v in made.items() if k != "prompts"}))
-check("provenance: a run.json without the prompts is stale", "does not record the prompts" in (data.check(folder, samples[1], "VH", "zero_shot") or ""))
+check("provenance: a run.json without the prompts is stale", "does not record the prompts" in (data.check(folder, samples[1], "VH", "zero_shot", "fake") or ""))
 (folder / "run.json").write_text(json.dumps(made))
 (folder / "run.json").unlink()
-check("provenance: a run without run.json is stale", "no run.json" in (data.check(folder, samples[1], "VH", "zero_shot") or ""))
+check("provenance: a run without run.json is stale", "no run.json" in (data.check(folder, samples[1], "VH", "zero_shot", "fake") or ""))
 (folder / "run.json").write_text(json.dumps(made))
 check("provenance: run.json records the library versions", "langchain-core" in made.get("libraries", {}))
 
@@ -302,10 +306,8 @@ results, log = quiet(analyze.load_results, "fake", "VH")
 check("analyze: a zero-shot run with fewer calls than its n is left out and named",
       samples[1] not in results["zero_shot"] and f"has 2 of its {N} calls" in log)
 
-# ---------------------------------------------------------------- a model without a calibrated reader stops before its first call
-llm.use("fake", "uncalibrated-model")
 try:
-    data.Run("zero_shot", "VH", samples[0])
+    data.Run("zero_shot", "VH", samples[0], llm.LLM("fake", "uncalibrated-model"))
     outcome = "ran"
 except ValueError:
     outcome = "refused"
@@ -317,14 +319,13 @@ try:
 except SystemExit as e:
     outcome = "refused" if "no mask reader" in str(e) else f"stopped: {e}"
 sys.argv = real_argv
-llm.use("fake", "fake")
 check("reader: run.py stops with the reason before making any call (fake provider here, so a failure costs nothing)", outcome == "refused" and not (data.RUNS / "uncalibrated-model").exists(), outcome)
 
 # ---------------------------------------------------------------- a bug in our code fails the image, and is not logged as a model failure
-real_paint = llm.paint
-llm.paint = lambda *args, **kwargs: 1 / 0  # type: ignore[assignment] # swapped on purpose for this check
-failed, log = quiet(run.run_all, "self_refine", samples[:1], "VH", N + 1, True) # another n, so --redo makes it again
-llm.paint = real_paint
+real_paint = fake.paint
+fake.paint = lambda *args, **kwargs: 1 / 0  # type: ignore[assignment] # swapped on purpose for this check
+failed, log = quiet(run_all, "self_refine", samples[:1], "VH", N + 1, True) # another n, so --redo makes it again
+fake.paint = real_paint  # type: ignore[method-assign]
 check("run: a bug in a loop step fails the image loudly", failed == [samples[0].image_id] and "ZeroDivisionError" in log)
 
 # ---------------------------------------------------------------- the model's pictures are used as they came back
@@ -334,59 +335,59 @@ shown: list[NDArray[np.uint8]] = [] # the attempt self_refine is shown on each c
 def recording(template: str, images: list[Image.Image], size: tuple[int, int], **fill: str) -> Image.Image:
     shown.append(np.asarray(images[1]))
     return real_paint(template, images, size, **fill)
-llm.paint = recording
-quiet(run.run_all, "self_refine", samples[:1], "VH", N + 2, True)
-llm.paint = real_paint
-folder = data.run_dir("self_refine", "VH", samples[0])
+fake.paint = recording  # type: ignore[method-assign]
+quiet(run_all, "self_refine", samples[:1], "VH", N + 2, True)
+fake.paint = real_paint  # type: ignore[method-assign]
+folder = data.run_dir("self_refine", "VH", samples[0], "fake")
 saved = [np.asarray(Image.open(f)) for f in folder.glob("step_*_output.png")]
 check("self_refine: is shown its own last picture as it came back, not a redrawing of its mask",
       shown and all(any(np.array_equal(x, y) for y in saved) for x in shown), f"{len(shown)} calls")
 img = samples[0].image("VH")
 attempt = overlay(img, np.asarray(img.convert("L")) < 60, "blue")
-llm.paint = lambda template, images, size, **fill: Image.new("RGB", size, (1, 2, 3)) # a tile no rule would keep
+fake.paint = lambda template, images, size, **fill: Image.new("RGB", size, (1, 2, 3)) # type: ignore[method-assign]
 pasted = []
 for action in ("ADD", "REMOVE"):
-    after, note = methods.apply_fix(Namespace(input=img, save=lambda *args: None), 1, attempt, f"Action: {action}\nBoundingBox: x1=100, y1=120, x2=150, y2=160")  # type: ignore[arg-type] # a stand-in with the two attributes apply_fix uses
+    after, note = methods.apply_fix(Namespace(input=img, save=lambda *args: None, llm=fake), 1, attempt, f"Action: {action}\nBoundingBox: x1=100, y1=120, x2=150, y2=160")  # type: ignore[arg-type] # a stand-in with the attributes apply_fix uses
     pasted.append(np.asarray(after))
-llm.paint = real_paint
+fake.paint = real_paint  # type: ignore[method-assign]
 x0, y0, x1, y1 = methods.crop_box((100, 120, 150, 160), *img.size)
 outside = np.ones(img.size[::-1], bool)
 outside[y0:y1, x0:x1] = False
 check("crop and paste: the model's tile is pasted as it came back (ADD or REMOVE alike), the rest of the picture is untouched",
       all((a[y0:y1, x0:x1] == (1, 2, 3)).all() and np.array_equal(a[outside], np.asarray(attempt)[outside]) for a in pasted))
-folder = data.run_dir("zero_shot", "VH", samples[2])
+folder = data.run_dir("zero_shot", "VH", samples[2], "fake")
 failed_before = data.failed_calls(folder)
-real_picture, llm.fake_picture = llm.fake_picture, lambda images, size: 1 / 0  # type: ignore[assignment,return-value] # swapped on purpose for this check
-failed, log = quiet(run.run_all, "zero_shot", samples[2:3], "VH", N + 1)
-llm.fake_picture = real_picture
+real_picture, fake.fake_picture = fake.fake_picture, lambda images, size: 1 / 0  # type: ignore[assignment,return-value] # swapped on purpose for this check
+failed, log = quiet(run_all, "zero_shot", samples[2:3], "VH", N + 1)
+fake.fake_picture = real_picture  # type: ignore[method-assign]
 check("run: a bug during a zero-shot call is not logged in failures.csv", failed and data.failed_calls(folder) == failed_before)
 
 # ---------------------------------------------------------------- run order and voting need a finished zero-shot
 other = next(x for x in data.load_samples() if x not in samples)
-failed, log = quiet(run.run_all, "self_refine", [other], "VH", N)
+failed, log = quiet(run_all, "self_refine", [other], "VH", N)
 check("run: a loop method without zero-shot call 1 fails and asks for zero_shot first", failed and "run zero_shot first" in log)
-quiet(run.run_all, "zero_shot", [other], "VH", N)
-folder = data.run_dir("zero_shot", "VH", other)
+quiet(run_all, "zero_shot", [other], "VH", N)
+folder = data.run_dir("zero_shot", "VH", other, "fake")
 made = json.loads((folder / "run.json").read_text())
 (folder / "run.json").write_text(json.dumps({**made, "n": N + 2}))
-failed, log = quiet(run.run_all, "voting", [other], "VH", N + 2)
+failed, log = quiet(run_all, "voting", [other], "VH", N + 2)
 check("run: voting refuses a zero-shot run that has fewer calls than its n", failed and "finish it first" in log)
 (folder / "run.json").write_text(json.dumps(made))
-failed, log = quiet(run.run_all, "voting", [other], "VH", N - 1)
+failed, log = quiet(run_all, "voting", [other], "VH", N - 1)
 check("run: voting refuses to count another number of votes than zero-shot's n", failed and "use the same --n" in log)
-quiet(run.run_all, "voting", [other], "VH", N)
+quiet(run_all, "voting", [other], "VH", N)
 check("run: voting records its number of votes, and the analysis shows it",
-      data.planned_n(data.run_dir("voting", "VH", other)) == N and quiet(analyze.load_results, "fake", "VH")[0]["voting"][other].n == N)
+      data.planned_n(data.run_dir("voting", "VH", other, "fake")) == N and quiet(analyze.load_results, "fake", "VH")[0]["voting"][other].n == N)
 
 # ---------------------------------------------------------------- crop and shape settings are part of a run's provenance
-folder = data.run_dir("generator_vs_critic_with_crop_and_paste", "VH", samples[0])
+folder = data.run_dir("generator_vs_critic_with_crop_and_paste", "VH", samples[0], "fake")
 methods.CROP_MARGIN += 1
-check("provenance: changed crop settings make a crop-and-paste run stale", "settings changed" in (data.check(folder, samples[0], "VH", "generator_vs_critic_with_crop_and_paste") or ""))
-zero = data.run_dir("zero_shot", "VH", samples[0])
-check("provenance: changed crop settings do not make a zero-shot run stale", data.check(zero, samples[0], "VH", "zero_shot") is None)
+check("provenance: changed crop settings make a crop-and-paste run stale", "settings changed" in (data.check(folder, samples[0], "VH", "generator_vs_critic_with_crop_and_paste", "fake") or ""))
+zero = data.run_dir("zero_shot", "VH", samples[0], "fake")
+check("provenance: changed crop settings do not make a zero-shot run stale", data.check(zero, samples[0], "VH", "zero_shot", "fake") is None)
 methods.CROP_MARGIN -= 1
 real_note, prompts.OUTLINE_NOTE = prompts.OUTLINE_NOTE, prompts.OUTLINE_NOTE + " Changed."
-check("provenance: a changed Claude outline note does not make other models' runs stale", data.check(zero, samples[0], "VH", "zero_shot") is None)
+check("provenance: a changed Claude outline note does not make other models' runs stale", data.check(zero, samples[0], "VH", "zero_shot", "fake") is None)
 prompts.OUTLINE_NOTE = real_note
 check("provenance: a non-default Claude model is checked like the default one (outline note recorded and compared)",
       "outline_note" in data.run_settings("zero_shot", "claude-sonnet-5-5") and "outline_note" not in data.run_settings("zero_shot", "gemini-3.1-flash-image"))
@@ -394,7 +395,7 @@ check("provenance: a non-default Claude model is checked like the default one (o
 # ---------------------------------------------------------------- gallery builds, and rebuilding one band keeps the other
 quiet(analyze.gallery, Namespace(model="fake", band=None))
 quiet(analyze.gallery, Namespace(model="fake", band=data.OPTICAL))
-folder = data.run_dir("zero_shot", "VH", samples[0])
+folder = data.run_dir("zero_shot", "VH", samples[0], "fake")
 rows = data.read_rows(folder)
 rows[0]["precision"] = "" # a blank cell, as in rows from older code
 with open(folder / "scores.csv", "w", newline="") as f:
@@ -407,41 +408,41 @@ check("gallery: builds both bands, and rebuilding one keeps the other",
       (analyze.GALLERY / "VH" / "scores.csv").exists() and (analyze.GALLERY / data.OPTICAL / "scores.csv").exists())
 
 # ---------------------------------------------------------------- one hard image is given up; two in a row stop the run
-real_picture, llm.fake_picture = llm.fake_picture, lambda images, size: (_ for _ in ()).throw(llm.CallFailed("down"))
+real_picture, fake.fake_picture = fake.fake_picture, lambda images, size: (_ for _ in ()).throw(llm.CallFailed("down"))  # type: ignore[method-assign]
 try:
-    failed, log = quiet(run.run_all, "self_refine", samples[:1], "VH", 10, True)
+    failed, log = quiet(run_all, "self_refine", samples[:1], "VH", 10, True)
     check("run: an image with 5 failed calls in a row is given up, and the run goes on", failed == [samples[0].image_id] and "GIVEN UP" in log)
-    quiet(run.run_all, "self_refine", samples[:3], "VH", 10, True)
+    quiet(run_all, "self_refine", samples[:3], "VH", 10, True)
     stopped = False
 except SystemExit:
     stopped = True
 check(f"run: {run.MODEL_DOWN_IMAGES} loop images in a row given up stop the run (an outage)", stopped)
 try:
     unused = [x for x in data.load_samples() if x not in samples and x != other][:3] # images no other check needs
-    quiet(run.run_all, "zero_shot", unused, "VH", N)
+    quiet(run_all, "zero_shot", unused, "VH", N)
     stopped = False
 except SystemExit:
     stopped = True
-llm.fake_picture = real_picture
+fake.fake_picture = real_picture  # type: ignore[method-assign]
 check(f"run: an outage also stops zero_shot ({run.MODEL_DOWN_IMAGES} images in a row given up)", stopped)
 check(f"run: all {llm.MAX_FAILS_IN_A_ROW} failed calls of a given-up zero-shot image are in failures.csv, the last one too",
-      data.failed_calls(data.run_dir("zero_shot", "VH", unused[0])) == llm.MAX_FAILS_IN_A_ROW,
-      f"{data.failed_calls(data.run_dir('zero_shot', 'VH', unused[0]))} logged")
+      data.failed_calls(data.run_dir("zero_shot", "VH", unused[0], "fake")) == llm.MAX_FAILS_IN_A_ROW,
+      f"{data.failed_calls(data.run_dir('zero_shot', 'VH', unused[0], 'fake'))} logged")
 
 # ---------------------------------------------------------------- an import error during a call is ours, not the model's
 class Broken:
     def invoke(self, messages: object) -> None:
         raise ImportError("no module named something")
-real_chat, real_provider = llm.chat_model, llm.provider
-llm.chat_model, llm.provider = (lambda *args: Broken()), "gemini"  # type: ignore[assignment] # swapped on purpose for this check
+real_chat, real_provider = fake.chat_model, fake.provider
+fake.chat_model, fake.provider = (lambda *args: Broken()), "gemini"  # type: ignore[assignment] # swapped on purpose for this check
 try:
-    llm.send("x", [], draws=False)
+    fake.send("x", [], draws=False)
     outcome = "no error"
 except llm.CallFailed:
     outcome = "CallFailed"
 except ImportError:
     outcome = "ImportError"
-llm.chat_model, llm.provider = real_chat, real_provider
+fake.chat_model, fake.provider = real_chat, real_provider  # type: ignore[method-assign]
 check("llm: an import error is not turned into a failed model call", outcome == "ImportError", outcome)
 import httpx
 for error, wanted in ((TypeError("bad message format"), "TypeError"), (AttributeError("no such field"), "AttributeError"),
@@ -449,9 +450,9 @@ for error, wanted in ((TypeError("bad message format"), "TypeError"), (Attribute
     class Raising:
         def invoke(self, messages: object, error: Exception = error) -> None:
             raise error
-    llm.chat_model, llm.provider = (lambda *args: Raising()), "gemini"  # type: ignore[assignment] # swapped on purpose for this check
+    fake.chat_model, fake.provider = (lambda *args: Raising()), "gemini"  # type: ignore[assignment] # swapped on purpose for this check
     try:
-        llm.send("x", [], draws=False)
+        fake.send("x", [], draws=False)
         outcome = "no error"
     except llm.CallFailed:
         outcome = "CallFailed"
@@ -459,7 +460,7 @@ for error, wanted in ((TypeError("bad message format"), "TypeError"), (Attribute
         outcome = type(e).__name__
     check(f"llm: a {type(error).__name__} during a call is {'a failed call' if wanted == 'CallFailed' else 'a crash (our bug), not a failed call'}",
           outcome == wanted, outcome)
-llm.chat_model, llm.provider = real_chat, real_provider
+fake.chat_model, fake.provider = real_chat, real_provider  # type: ignore[method-assign]
 
 # ---------------------------------------------------------------- a cut-off picture is a failed call; the reply's format is recorded
 class Reply: # what a provider sends back, with the picture as LangChain's standard image block
@@ -471,38 +472,38 @@ def reply_of(picture: Image.Image, fmt: str) -> bytes:
     picture.save(buffer, format=fmt)
     return buffer.getvalue()
 picture = samples[0].image("VH")
-real_send, real_provider = llm.send, llm.provider
-llm.provider = "gemini"
+real_send, real_provider = fake.send, fake.provider
+fake.provider = "gemini"
 for fmt in ("PNG", "JPEG"):
     raw = reply_of(picture, fmt)
-    llm.send = lambda *args, **kwargs: Reply(raw[:len(raw) // 2])  # type: ignore[assignment] # swapped on purpose for this check
+    fake.send = lambda *args, **kwargs: Reply(raw[:len(raw) // 2])  # type: ignore[assignment] # swapped on purpose for this check
     try:
-        llm.draw("x", [picture], picture.size)
+        fake.draw("x", [picture], picture.size)
         outcome = "no error"
     except llm.CallFailed:
         outcome = "CallFailed"
     check(f"llm: a cut-off {fmt} picture is a failed call, not a crash", outcome == "CallFailed", outcome)
-    llm.send = lambda *args, **kwargs: Reply(raw)  # type: ignore[assignment] # swapped on purpose for this check
-    llm.draw("x", [picture], picture.size)
-    check(f"llm: a {fmt} reply is recorded as such", llm.last_reply == f"{fmt} RGB {picture.width}x{picture.height}", llm.last_reply)
-llm.send = lambda *args, **kwargs: Reply(reply_of(picture.resize((2 * picture.width, 2 * picture.height)), "PNG"))  # type: ignore[assignment] # swapped on purpose for this check
-got, log = quiet(llm.draw, "x", [picture], picture.size)
+    fake.send = lambda *args, **kwargs: Reply(raw)  # type: ignore[assignment] # swapped on purpose for this check
+    fake.draw("x", [picture], picture.size)
+    check(f"llm: a {fmt} reply is recorded as such", fake.last_reply == f"{fmt} RGB {picture.width}x{picture.height}", fake.last_reply)
+fake.send = lambda *args, **kwargs: Reply(reply_of(picture.resize((2 * picture.width, 2 * picture.height)), "PNG"))  # type: ignore[assignment] # swapped on purpose for this check
+got, log = quiet(fake.draw, "x", [picture], picture.size)
 check("llm: a reply of another size is resized to the input's, and the output says so",
       got.size == picture.size and f"resized to {picture.width}x{picture.height}" in log, log)
-llm.send = lambda *args, **kwargs: Reply(reply_of(picture, "PNG"))  # type: ignore[assignment] # swapped on purpose for this check
-got, log = quiet(llm.draw, "x", [picture], picture.size)
+fake.send = lambda *args, **kwargs: Reply(reply_of(picture, "PNG"))  # type: ignore[assignment] # swapped on purpose for this check
+got, log = quiet(fake.draw, "x", [picture], picture.size)
 check("llm: a reply of the input's size is used exactly as sent, and nothing is printed", np.array_equal(np.asarray(got), np.asarray(picture)) and not log, log)
-llm.send, llm.provider, llm.last_reply = real_send, real_provider, ""
+fake.send, fake.provider, fake.last_reply = real_send, real_provider, ""  # type: ignore[method-assign]
 
 # ---------------------------------------------------------------- OpenRouter: two roles, the two endpoints, reply shapes
-llm.use("openrouter")
+fake = llm.LLM("openrouter")
 check("openrouter: FLUX.2 Klein paints and DeepSeek writes the critiques by default",
-      llm.model_name() == "black-forest-labs/flux.2-klein-4b" and llm.critic_name() == "deepseek/deepseek-v4.1-flash-1017",
-      f"{llm.model_name()} / {llm.critic_name()}")
+      fake.model == "black-forest-labs/flux.2-klein-4b" and fake.critic == "deepseek/deepseek-v4.1-flash-1017",
+      f"{fake.model} / {fake.critic}")
 check("openrouter: one safe folder name per model; a critic run names both, so two critics never overwrite each other",
-      data.run_label("zero_shot") == "black-forest-labs__flux.2-klein-4b"
-      and data.run_label("generator_vs_critic") == "black-forest-labs__flux.2-klein-4b@deepseek__deepseek-v4.1-flash-1017",
-      data.run_label("generator_vs_critic"))
+      data.run_label("zero_shot", fake.model, fake.critic) == "black-forest-labs__flux.2-klein-4b"
+      and data.run_label("generator_vs_critic", fake.model, fake.critic) == "black-forest-labs__flux.2-klein-4b@deepseek__deepseek-v4.1-flash-1017",
+      data.run_label("generator_vs_critic", fake.model, fake.critic))
 check("openrouter: the aspect ratio is the allowed one closest to the picture",
       llm.aspect_ratio((512, 512)) == "1:1" and llm.aspect_ratio((400, 300)) == "4:3", llm.aspect_ratio((400, 300)))
 check("openrouter: analysis reads a generator-only method from the generator folder of a critic run",
@@ -518,41 +519,41 @@ def image_reply(url: str, payload: dict[str, Any]) -> dict[str, Any]:
     calls.append((url, payload))
     return {"data": [{"b64_json": base64.b64encode(reply_of(painted, "PNG")).decode()}], "model": payload["model"]}
 llm.openrouter_json = image_reply # swapped on purpose for this check: no call is made
-got, log = quiet(llm.paint, "paint this", [picture, truth_picture], picture.size)
+got, log = quiet(fake.paint, "paint this", [picture, truth_picture], picture.size)
 url, payload = calls[-1]
 check("openrouter: a paint call asks /images for PNG base64, 1:1, with every input picture as a reference",
-      url == llm.OPENROUTER_IMAGES and payload["model"] == llm.model_name() and payload["output_format"] == "png"
+      url == llm.OPENROUTER_IMAGES and payload["model"] == fake.model and payload["output_format"] == "png"
       and payload["response_format"] == "b64_json" and payload["aspect_ratio"] == "1:1"
       and len(payload["input_references"]) == 2
       and payload["input_references"][0]["image_url"]["url"].startswith("data:image/png;base64,"), payload)
 check("openrouter: the painted picture comes back at the input's size and its format and model are recorded",
       np.array_equal(np.asarray(got), np.asarray(painted)) and not log
-      and llm.last_reply == f"PNG RGB {picture.width}x{picture.height}" and llm.last_model_version == llm.model_name(),
-      f"{llm.last_reply} / {llm.last_model_version} / {log}")
+      and fake.last_reply == f"PNG RGB {picture.width}x{picture.height}" and fake.last_model_version == fake.model,
+      f"{fake.last_reply} / {fake.last_model_version} / {log}")
 
 def text_reply(url: str, payload: dict[str, Any]) -> dict[str, Any]:
     calls.append((url, payload))
     return {"choices": [{"message": {"content": [{"type": "text", "text": "Action: ADD\nBoundingBox: x1=1, y1=2, x2=3, y2=4"}]}}],
             "model": payload["model"]}
 llm.openrouter_json = text_reply # swapped on purpose for this check
-answer = llm.ask("judge this", [picture])
+answer = fake.ask("judge this", [picture])
 url, payload = calls[-1]
 check("openrouter: a critique asks /chat/completions of the text model, with the picture and then the prompt",
       answer.startswith("Action: ADD") and url == llm.OPENROUTER_CHAT
-      and payload["model"] == llm.critic_name() == "deepseek/deepseek-v4.1-flash-1017"
+      and payload["model"] == fake.critic == "deepseek/deepseek-v4.1-flash-1017"
       and payload["messages"][0]["content"][0]["type"] == "image_url"
       and payload["messages"][0]["content"][-1] == {"type": "text", "text": "judge this"}, payload)
 llm.openrouter_json = real_json
-llm.use("openrouter", "black-forest-labs/flux-3-image")
+fake = llm.LLM("openrouter", "black-forest-labs/flux-3-image")
 calls.clear()
 llm.openrouter_json = image_reply # same fake reply, records the payload
-llm.paint("paint this", [picture], picture.size)
+fake.paint("paint this", [picture], picture.size)
 _, flux3_payload = calls[-1]
 check("openrouter: FLUX 3 Image gets its 768 px setting and no unsupported output_format",
       flux3_payload["resolution"] == "768" and "output_format" not in flux3_payload and flux3_payload["model"] == "black-forest-labs/flux-3-image",
       flux3_payload)
 llm.openrouter_json = real_json
-llm.use("openrouter")
+fake = llm.LLM("openrouter")
 
 class ORResponse: # an OpenRouter error reply, without the network
     def __init__(self, status: int, body: str) -> None:
@@ -599,7 +600,7 @@ if saved_key is None:
 else:
     os.environ["OPENROUTER_API_KEY"] = saved_key
 llm.RATE_WAITS = saved_waits
-llm.use("fake")
+fake = llm.LLM("fake")
 
 # ---------------------------------------------------------------- the other analysis commands run
 log = printed(analyze.thresholds, Namespace(model="fake", band=None))
@@ -620,59 +621,59 @@ with open(data.ROOT / "results" / "baseline.csv", newline="") as baseline_file:
 check("analyze: baseline reproduces results/baseline.csv exactly", fresh_baseline == saved_baseline)
 
 # ---------------------------------------------------------------- an outage stops the run instead of filling it with no-op steps
-real_picture, llm.fake_picture = llm.fake_picture, lambda images, size: (_ for _ in ()).throw(llm.CallFailed("down"))
+real_picture, fake.fake_picture = fake.fake_picture, lambda images, size: (_ for _ in ()).throw(llm.CallFailed("down"))  # type: ignore[method-assign]
 try:
-    quiet(self_refine, samples[1], "VH", 10, True)
+    quiet(self_refine, fake, samples[1], "VH", 10, True)
     stopped = False
 except llm.ServiceDown:
     stopped = True
-llm.fake_picture = real_picture
+fake.fake_picture = real_picture  # type: ignore[method-assign]
 check(f"llm: {llm.MAX_FAILS_IN_A_ROW} failed calls in a row stop the run", stopped)
 
 # ---------------------------------------------------------------- --redo remakes only stale runs; runs left alone give exit status 1
 again = samples[1]
-folder = data.run_dir("zero_shot", data.OPTICAL, again)
+folder = data.run_dir("zero_shot", data.OPTICAL, again, "fake")
 first_call = (folder / "step_1_output.png").stat().st_mtime_ns
-failed, log = quiet(run.run_all, "zero_shot", [again], data.OPTICAL, N, True)
+failed, log = quiet(run_all, "zero_shot", [again], data.OPTICAL, N, True)
 check("run: --redo leaves a finished, up-to-date run alone (no paid call made again)",
       not failed and "done, skipped" in log and (folder / "step_1_output.png").stat().st_mtime_ns == first_call, log[-300:])
 made = json.loads((folder / "run.json").read_text())
 (folder / "run.json").write_text(json.dumps({**made, "thresholds": [0, 0]}))
-failed, log = quiet(run.run_all, "zero_shot", [again], data.OPTICAL, N)
+failed, log = quiet(run_all, "zero_shot", [again], data.OPTICAL, N)
 check("run: an image left alone as stale counts as not done (exit status 1)", failed == [again.image_id] and "use --redo" in log)
-failed, log = quiet(run.run_all, "zero_shot", [again], data.OPTICAL, N, True)
-check("run: --redo makes a stale run again", not failed and data.status("zero_shot", data.OPTICAL, again, N) == (True, None), log[-300:])
+failed, log = quiet(run_all, "zero_shot", [again], data.OPTICAL, N, True)
+check("run: --redo makes a stale run again", not failed and data.status("zero_shot", data.OPTICAL, again, N, "fake") == (True, None), log[-300:])
 rows = data.read_rows(folder)
 with open(folder / "scores.csv", "w", newline="") as f: # as if the --redo run stopped after 2 calls
     writer = csv.DictWriter(f, fieldnames=rows[0].keys())
     writer.writeheader()
     writer.writerows(rows[:2])
 first_call = (folder / "step_1_output.png").stat().st_mtime_ns
-failed, log = quiet(run.run_all, "zero_shot", [again], data.OPTICAL, N, True)
+failed, log = quiet(run_all, "zero_shot", [again], data.OPTICAL, N, True)
 check("run: repeating a stopped --redo command goes on where it stopped, it does not start over",
       not failed and len(data.read_rows(folder)) == N and (folder / "step_1_output.png").stat().st_mtime_ns == first_call, log[-300:])
 
 # ---------------------------------------------------------------- a run whose critic differs names both models, and check() reads them back
-llm.use("fake", critic_model="fake-critic")
+fake_critic = llm.LLM("fake", critic_model="fake-critic")
 probe = samples[0]
-probe_label = data.run_label("generator_vs_critic")
+probe_label = data.run_label("generator_vs_critic", "fake", "fake-critic")
 check("provenance: a generator-only run does not record the critic; a critic run does",
-      data.made_with("zero_shot", "VH", probe)["critic"] == "fake"
-      and data.made_with("generator_vs_critic", "VH", probe)["critic"] == "fake-critic")
-data.Run("generator_vs_critic", "VH", probe, depends={"n": N})
-probe_dir = data.run_dir("generator_vs_critic", "VH", probe)
+      data.made_with("zero_shot", "VH", probe, "fake", "fake")["critic"] == "fake"
+      and data.made_with("generator_vs_critic", "VH", probe, "fake", "fake-critic")["critic"] == "fake-critic")
+data.Run("generator_vs_critic", "VH", probe, fake_critic, depends={"n": N})
+probe_dir = data.run_dir("generator_vs_critic", "VH", probe, probe_label)
 check("provenance: a critic run lives under a folder that names the generator and the critic", probe_dir.parents[2].name == probe_label,
       f"{probe_dir.parents[2].name} vs {probe_label}")
 check("provenance: check() reads both models back from run.json and finds the run current",
       data.check(probe_dir, probe, "VH", "generator_vs_critic", probe_label) is None,
       data.check(probe_dir, probe, "VH", "generator_vs_critic", probe_label))
-quiet(methods.generator_vs_critic, probe, "VH", 1)
+quiet(methods.generator_vs_critic, fake_critic, probe, "VH", 1)
 merged, _ = quiet(analyze.load_results, probe_label, "VH")
 check("analyze: a critic run label also reads its generator-only runs, so zero_shot and the loop are compared",
       "zero_shot" in merged and probe in merged["zero_shot"]
       and "generator_vs_critic" in merged and probe in merged["generator_vs_critic"],
       f"{sorted(merged)}")
-llm.use("fake", critic_model="fake")
+fake = llm.LLM("fake")
 
 shutil.rmtree(temp) # kept when a check fails, to look at
 print(f"\nall {passed} checks passed")
