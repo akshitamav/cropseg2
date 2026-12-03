@@ -279,43 +279,6 @@ def write_rows(folder: Path, rows: list[Row]) -> None:
         writer.writerows(rows)
 
 
-# Reads the saved pictures of a zero_shot or oracle_generator run again with the mask reader in use (masks.THRESHOLDS): masks,
-# scores are made again, run.json records the thresholds. No call, no cost. Each of their calls stands alone, so this is
-# what the run would have scored. Not for loop methods: their later steps depended on the masks the critic saw, run them again
-# Refused if the run is stale for any other reason than the thresholds
-def reread(method: str, band: str, sample: Sample, model: str | None = None) -> list[Row]:
-    if method not in CALL_METHODS:
-        raise ValueError(f"{method}: only zero_shot and oracle_generator can be read again, a loop method must be run again")
-    folder = run_dir(method, band, sample, model)
-    rows = read_rows(folder)
-    if not rows:
-        raise FileNotFoundError(f"no saved run in {folder}")
-    if problem := check(folder, sample, band, method, model, ignore=("thresholds",)):
-        raise StaleRun(f"cannot be read again, it is stale for another reason: {problem}")
-    # Everything is read and scored first: a missing or broken picture stops it before anything is written
-    import llm
-    made = json.loads((folder / "run.json").read_text())
-    generator = str(made.get("generator") or made.get("model") or model or llm.model_name())
-    critic = str(made.get("critic") or generator)
-    picture, gt, color = sample.image(band), sample.ground_truth(band), PAINT_COLOR[band]
-    thresholds = masks.thresholds_for(generator, color)
-    masks_now = []
-    for row in rows:
-        painted = Image.open(folder / f"step_{row['step']}_output.png")
-        painted.load()
-        mask, scores = measured(picture, gt, color, thresholds, painted)
-        masks_now.append(mask)
-        row.pop("shift_px", None) # a column of older code (a shift estimate), no longer made
-        row.update(scores)
-    for row, mask in zip(rows, masks_now):
-        mask_image(mask).save(folder / f"step_{row['step']}_mask.png")
-    write_rows(folder, rows)
-    # run.json last: until it records the new thresholds the run counts as stale, so a stop in between is never mixed in unnoticed
-    path = folder / "run.json"
-    made = json.loads(path.read_text())
-    path.write_text(json.dumps({**made, "thresholds": made_with(method, band, sample, generator, critic)["thresholds"]}, indent=1))
-    return rows
-
 
 # Saves what a method does on one image and scores every step
 #   resume=True keeps the saved steps (refused if the run no longer matches its inputs). Otherwise the old steps are deleted

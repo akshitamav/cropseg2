@@ -11,7 +11,7 @@
 2. Download: `./datasets_download/download_datasets.sh` (Sen1Floods11, S1S2-Water). GEOID-Flood comes from the authors' `get_data.py`, see the script
 3. Convert to PNGs: `python datasets_processing/convert_<dataset>.py`, then `python datasets_processing/export_optical.py`. Details in `datasets_processing/README.md`
 4. Pick the test images: `python data_selection/select_images.py`. Details in `data_selection/README.md`
-5. **Test for free first**: `python selftest.py` (164 checks, about a minute, no calls, `runs/` untouched). It runs every method on both bands with the fake model, which misbehaves on purpose the way real models do: no picture, a re-framed or shifted picture, boxes in other orders and scales, unreadable answers, critiques that say "radar" or "blue". Each check is a bug found once. Run it after every code change. `--provider fake` also works with `run.py` (results in `runs/fake/`, which `analyze.py` leaves out unless given `--model fake`)
+5. **Test for free first**: `python selftest.py` (160 checks, about a minute, no calls, `runs/` untouched). It runs every method on both bands with the fake model, which misbehaves on purpose the way real models do: no picture, a re-framed or shifted picture, boxes in other orders and scales, unreadable answers, critiques that say "radar" or "blue". Each check is a bug found once. Run it after every code change. `--provider fake` also works with `run.py` (results in `runs/fake/`, which `analyze.py` leaves out unless given `--model fake`)
 6. Run: `python run.py <method>` (SAR) or `python run.py <method> --band optical_rgb` (optical)
 7. Results, no calls and no keys needed: `python analyze.py summary | paired | thresholds | baseline | gallery` (see the top of `analyze.py`)
 

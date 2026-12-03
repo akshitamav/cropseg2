@@ -282,47 +282,6 @@ methods.PROMPTS["zero_shot"] = saved_prompts
 real_thresholds = dict(masks.THRESHOLDS["fake"])
 masks.THRESHOLDS["fake"]["blue"] = (masks.THRESHOLDS["fake"]["blue"][0] + 1, None)
 check("provenance: changed mask thresholds make the run stale", "thresholds changed" in (data.check(folder, samples[1], "VH", "zero_shot") or ""))
-rows_before = data.read_rows(folder)
-reread_rows = data.reread("zero_shot", "VH", samples[1])
-fresh = [masks.score(samples[1].ground_truth("VH"), extract_water_mask(samples[1].image("VH"), Image.open(folder / f"step_{r['step']}_output.png"), "blue", masks.thresholds_for("fake", "blue")))["iou"]
-         for r in reread_rows]
-check("reread: the saved pictures are read again with the new reader, the run is no longer stale, the calls are kept",
-      data.check(folder, samples[1], "VH", "zero_shot") is None and len(reread_rows) == len(rows_before)
-      and all(abs(float(r["iou"]) - f) < 1e-3 for r, f in zip(reread_rows, fresh))
-      and [r["model_version"] for r in reread_rows] == [r["model_version"] for r in rows_before])
-masks.THRESHOLDS["fake"].update(real_thresholds)
-data.reread("zero_shot", "VH", samples[1]) # back to the thresholds in use
-try:
-    data.reread("self_refine", "VH", samples[1])
-    outcome = "read again"
-except ValueError:
-    outcome = "refused"
-check("reread: a loop method is refused (its later steps depended on the masks), it must be run again", outcome == "refused", outcome)
-# Stale for the thresholds AND a prompt: refused, and nothing written (run.json keeps the old thresholds, so it stays stale)
-masks.THRESHOLDS["fake"]["blue"] = (masks.THRESHOLDS["fake"]["blue"][0] + 1, None)
-saved_prompts = methods.PROMPTS["zero_shot"]
-methods.PROMPTS["zero_shot"] = [saved_prompts[0] + " Changed."]
-before = {name: (folder / name).read_bytes() for name in ("run.json", "scores.csv", "step_1_mask.png")}
-try:
-    data.reread("zero_shot", "VH", samples[1])
-    outcome = "read again"
-except data.StaleRun:
-    outcome = "refused"
-methods.PROMPTS["zero_shot"] = saved_prompts
-check("reread: a run stale for another reason (a changed prompt) is refused and nothing is written",
-      outcome == "refused" and all((folder / name).read_bytes() == b for name, b in before.items()), outcome)
-# A missing picture part way: stops before anything is written, and the run stays stale (old and new scores are never mixed)
-hidden = folder / f"step_{len(data.read_rows(folder))}_output.png"
-hidden.rename(hidden.with_suffix(".hidden"))
-try:
-    data.reread("zero_shot", "VH", samples[1])
-    outcome = "read again"
-except FileNotFoundError:
-    outcome = "stopped"
-hidden.with_suffix(".hidden").rename(hidden)
-check("reread: a missing picture stops it before anything is written, and the run stays stale",
-      outcome == "stopped" and all((folder / name).read_bytes() == b for name, b in before.items())
-      and "thresholds changed" in (data.check(folder, samples[1], "VH", "zero_shot") or ""), outcome)
 masks.THRESHOLDS["fake"].update(real_thresholds)
 made = json.loads((folder / "run.json").read_text())
 (folder / "run.json").write_text(json.dumps({k: v for k, v in made.items() if k != "prompts"}))
